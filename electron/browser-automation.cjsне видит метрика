@@ -1,0 +1,1286 @@
+/**
+ * browser-automation.cjs v9.2
+ *
+ * ИЗМЕНЕНИЯ v9.2 (относительно v9.1) — АНТИРОБОТНОСТЬ:
+ *
+ * 1. CDP PATCH: Перехват CDP-детекта через Error.stack injection
+ *    (основной способ определения Puppeteer в 2025)
+ * 2. MOUSE: Движения по Безье с overshoot, hesitation, jitter,
+ *    переменная скорость (Fitts's law), микро-дрожание
+ * 3. SCROLL: wheel events вместо window.scrollBy (как реальная мышь),
+ *    рывки, паузы "чтения", случайные скорости
+ * 4. IDLE MOVEMENTS: Фоновые микро-движения мыши во время "чтения"
+ * 5. FOCUS/BLUR: Генерация mouseover/mouseout/focus/blur событий
+ * 6. TIMING: Переменные задержки с нормальным распределением
+ * 7. openPage: Улучшенные антидетект-инъекции (CDP, iframe, permissions)
+ *
+ * КАПЧА — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+ * АНАЛИТИКА — из v9.1 (клик без goto, ожидание Метрики)
+ */
+const path = require('path');
+const fs = require('fs');
+const { app } = require('electron');
+
+const T = 60000;
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// Нормальное распределение для человечных задержек
+const gaussRandom = (mean, stddev) => {
+  let u = 0, v = 0;
+  while (u === 0) u = Math.random();
+  while (v === 0) v = Math.random();
+  const n = Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+  return Math.max(0, mean + stddev * n);
+};
+
+// Человечная пауза (нормальное распределение вместо uniform)
+const humanSleep = (min, max) => {
+  const mean = (min + max) / 2;
+  const stddev = (max - min) / 4;
+  return sleep(Math.max(min * 0.5, gaussRandom(mean, stddev)));
+};
+
+let Solver = null;
+try { Solver = require('@2captcha/captcha-solver').Solver; } catch {
+  try { Solver = require('2captcha-ts').Solver; } catch {}
+}
+
+class BrowserAutomation {
+  constructor(o = {}) {
+    this.onLog = o.onLog || (() => {});
+    this.onScreenshot = o.onScreenshot || (() => {});
+    this.puppeteer = null;
+    this.solver = null;
+    this.store = path.join(app.getPath('userData'), 'profile-storage');
+    if (!fs.existsSync(this.store)) fs.mkdirSync(this.store, { recursive: true });
+  }
+
+  log(l, m) { this.onLog(l, m); console.log(`[BA][${l}] ${m}`); }
+
+  // ================================================================
+  //  START — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+  // ================================================================
+  async start(o = {}) {
+    const key = o.rucaptchaApiKey;
+    if (key) {
+      try {
+        const pptr = require('puppeteer-extra');
+        try {
+          const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+          pptr.use(StealthPlugin());
+          this.log('success', '✅ stealth plugin');
+        } catch { this.log('warn', '⚠️ puppeteer-extra-plugin-stealth не установлен'); }
+        const Plugin = require('puppeteer-extra-plugin-recaptcha');
+        pptr.use(Plugin({ provider: { id: '2captcha', token: key }, visualFeedback: true }));
+        this.puppeteer = pptr;
+        this.log('success', '✅ puppeteer-extra + recaptcha plugin');
+      } catch (e) {
+        this.puppeteer = require('puppeteer');
+        this.log('warn', `⚠️ puppeteer-extra: ${e.message}`);
+      }
+      if (Solver) {
+        this.solver = new Solver(key);
+        try {
+          if (this.solver._in) this.solver._in = this.solver._in.replace('2captcha.com', 'rucaptcha.com');
+          if (this.solver._res) this.solver._res = this.solver._res.replace('2captcha.com', 'rucaptcha.com');
+          const proto = Object.getPrototypeOf(this.solver);
+          if (proto) {
+            const inDesc = Object.getOwnPropertyDescriptor(proto, 'in');
+            const resDesc = Object.getOwnPropertyDescriptor(proto, 'res');
+            if (inDesc?.get) {
+              const origIn = inDesc.get.bind(this.solver);
+              const origRes = resDesc?.get?.bind(this.solver);
+              Object.defineProperty(this.solver, 'in', { get: () => origIn().replace('2captcha.com', 'rucaptcha.com') });
+              if (origRes) Object.defineProperty(this.solver, 'res', { get: () => origRes().replace('2captcha.com', 'rucaptcha.com') });
+            }
+          }
+        } catch (e) { this.log('warn', `⚠️ rucaptcha.com switch: ${e.message}`); }
+        this.log('success', '✅ 2captcha Solver (rucaptcha.com)');
+        try { this.log('info', `💰 ${await this.solver.balance()} ₽`); } catch (e) { this.log('warn', `⚠️ Balance: ${e}`); }
+      }
+    } else {
+      try {
+        const pptr = require('puppeteer-extra');
+        try { const S = require('puppeteer-extra-plugin-stealth'); pptr.use(S()); } catch {}
+        this.puppeteer = pptr;
+      } catch { this.puppeteer = require('puppeteer'); }
+    }
+    return { success: true };
+  }
+
+  async stop() { this.solver = null; }
+
+  // ================================================================
+  //  OPEN BROWSER — v9.2: дополнительные флаги антидетекта
+  // ================================================================
+  async openBrowser(proxy) {
+    const a = [
+      '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+      '--disable-gpu', '--window-size=1366,768',
+      '--disable-blink-features=AutomationControlled',
+      '--disable-infobars',
+      // v9.2: Доп. флаги против CDP-детекта
+      '--disable-component-extensions-with-background-pages',
+      '--disable-default-apps',
+      '--disable-features=TranslateUI',
+      '--lang=ru-RU,ru',
+    ];
+    if (proxy?.address) a.push(`--proxy-server=${proxy.type||'http'}://${proxy.address}:${proxy.port}`);
+    return this.puppeteer.launch({ headless: false, defaultViewport: null, args: a });
+  }
+
+  // ================================================================
+  //  OPEN PAGE — v9.2: Усиленные антидетект-инъекции
+  // ================================================================
+  async openPage(br, profile, proxy) {
+    const pg = await br.newPage();
+    pg.setDefaultTimeout(T); pg.setDefaultNavigationTimeout(T);
+    if (profile?.userAgent) await pg.setUserAgent(profile.userAgent);
+    if (profile?.resolution) { const [w,h]=profile.resolution.split('x').map(Number); if(w>0)await pg.setViewport({width:w,height:h}); }
+    if (proxy?.login) await pg.authenticate({username:proxy.login,password:proxy.password});
+    if (profile?.language) await pg.setExtraHTTPHeaders({'Accept-Language':profile.language});
+
+    await pg.evaluateOnNewDocument(() => {
+      // === CDP PATCH (v9.2) ===
+      // Перехватываем сериализацию Error.stack через CDP
+      // Это основной способ определения Puppeteer в 2025
+      const _Error = Error;
+      const _getStackTrace = _Error.captureStackTrace;
+      if (_getStackTrace) {
+        _Error.captureStackTrace = function(obj, fn) {
+          _getStackTrace.call(_Error, obj, fn);
+          if (obj.stack) {
+            obj.stack = obj.stack
+              .replace(/puppeteer/gi, 'chrome')
+              .replace(/HeadlessChrome/g, 'Chrome')
+              .replace(/devtools/gi, 'extensions');
+          }
+        };
+      }
+      // Защита от детекта через console.debug в CDP
+      const _consoleDebug = console.debug;
+      console.debug = function(...args) {
+        if (args.length && typeof args[0] === 'string' && args[0].includes('Runtime.consoleAPICalled')) return;
+        return _consoleDebug.apply(this, args);
+      };
+
+      // webdriver
+      Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+      // chrome runtime — более реалистичная подмена
+      if (!window.chrome) window.chrome = {};
+      window.chrome.runtime = { id: undefined, connect: () => {}, sendMessage: () => {} };
+      window.chrome.loadTimes = () => ({
+        requestTime: Date.now() / 1000 - Math.random() * 10,
+        startLoadTime: Date.now() / 1000 - Math.random() * 5,
+        commitLoadTime: Date.now() / 1000 - Math.random() * 3,
+        finishDocumentLoadTime: Date.now() / 1000 - Math.random() * 2,
+        finishLoadTime: Date.now() / 1000 - Math.random(),
+        firstPaintTime: Date.now() / 1000 - Math.random() * 4,
+        firstPaintAfterLoadTime: 0,
+        navigationType: 'Other',
+        wasFetchedViaSpdy: false,
+        wasNpnNegotiated: true,
+        npnNegotiatedProtocol: 'h2',
+        wasAlternateProtocolAvailable: false,
+        connectionInfo: 'h2',
+      });
+      window.chrome.csi = () => ({
+        onloadT: Date.now(), startE: Date.now() - Math.random() * 3000,
+        pageT: Math.random() * 5000, tran: 15,
+      });
+
+      // languages
+      Object.defineProperty(navigator, 'languages', { get: () => ['ru-RU', 'ru', 'en-US', 'en'] });
+
+      // v9.2: plugins — реалистичный массив вместо [1,2,3,4,5]
+      const pluginData = [
+        { name: 'Chrome PDF Plugin', description: 'Portable Document Format', filename: 'internal-pdf-viewer', length: 1 },
+        { name: 'Chrome PDF Viewer', description: '', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai', length: 1 },
+        { name: 'Native Client', description: '', filename: 'internal-nacl-plugin', length: 2 },
+      ];
+      const fakePlugins = {
+        length: pluginData.length,
+        item: (i) => pluginData[i] || null,
+        namedItem: (name) => pluginData.find(p => p.name === name) || null,
+        refresh: () => {},
+        [Symbol.iterator]: function*() { for (const p of pluginData) yield p; },
+      };
+      for (let i = 0; i < pluginData.length; i++) fakePlugins[i] = pluginData[i];
+      Object.defineProperty(navigator, 'plugins', { get: () => fakePlugins });
+
+      // v9.2: mimeTypes — реалистичные
+      const mimeData = [
+        { type: 'application/pdf', description: 'Portable Document Format', suffixes: 'pdf' },
+        { type: 'application/x-google-chrome-pdf', description: 'Portable Document Format', suffixes: 'pdf' },
+      ];
+      const fakeMimes = { length: mimeData.length, item: (i) => mimeData[i] || null, namedItem: (t) => mimeData.find(m => m.type === t) || null, [Symbol.iterator]: function*() { for (const m of mimeData) yield m; } };
+      for (let i = 0; i < mimeData.length; i++) fakeMimes[i] = mimeData[i];
+      Object.defineProperty(navigator, 'mimeTypes', { get: () => fakeMimes });
+
+      // hardwareConcurrency — фиксированное для сессии
+      const cores = [4, 6, 8, 12, 16][Math.floor(Math.random() * 5)];
+      Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => cores });
+      const mem = [4, 8, 8, 16][Math.floor(Math.random() * 4)];
+      Object.defineProperty(navigator, 'deviceMemory', { get: () => mem });
+      Object.defineProperty(navigator, 'maxTouchPoints', { get: () => 0 });
+
+      // permissions
+      const origQuery = window.navigator.permissions?.query;
+      if (origQuery) {
+        window.navigator.permissions.query = (p) =>
+          p.name === 'notifications' ? Promise.resolve({ state: Notification.permission }) : origQuery.call(navigator.permissions, p);
+      }
+
+      // v9.2: Notification API — реальный браузер имеет конструктор
+      try {
+        const _Notification = window.Notification;
+        if (_Notification) {
+          Object.defineProperty(_Notification, 'permission', { get: () => 'default' });
+        }
+      } catch {}
+
+      // v9.2: Connection API
+      if (!navigator.connection) {
+        Object.defineProperty(navigator, 'connection', {
+          get: () => ({
+            effectiveType: '4g', rtt: 50 + Math.floor(Math.random() * 100),
+            downlink: 1.5 + Math.random() * 8, saveData: false,
+            onchange: null, addEventListener: () => {}, removeEventListener: () => {},
+          }),
+        });
+      }
+
+      // v9.2: Убираем Puppeteer из Error.stack
+      const OrigError = Error;
+      Error = class extends OrigError {
+        constructor(m) {
+          super(m);
+          if (this.stack) this.stack = this.stack.replace(/puppeteer/gi, 'browser').replace(/pptr:/g, '');
+        }
+      };
+      Error.captureStackTrace = OrigError.captureStackTrace;
+      Error.stackTraceLimit = OrigError.stackTraceLimit;
+
+      // v9.2: iframe contentWindow protection
+      const origFrame = HTMLIFrameElement.prototype.__lookupGetter__('contentWindow');
+      if (origFrame) {
+        Object.defineProperty(HTMLIFrameElement.prototype, 'contentWindow', {
+          get: function() {
+            const w = origFrame.call(this);
+            if (w) {
+              try { Object.defineProperty(w.navigator, 'webdriver', { get: () => undefined }); } catch {}
+            }
+            return w;
+          }
+        });
+      }
+    });
+
+    // Загрузка cookies
+    try{const f=path.join(this.store,`${profile?.id}.json`);if(profile?.id&&fs.existsSync(f)){const c=JSON.parse(fs.readFileSync(f,'utf8'));if(Array.isArray(c)&&c.length)await pg.setCookie(...c);}}catch{}
+
+    try {
+      const ctx = br.defaultBrowserContext();
+      await ctx.overridePermissions('https://ya.ru', []);
+      await ctx.overridePermissions('https://yandex.ru', []);
+      await ctx.overridePermissions('https://www.google.com', []);
+    } catch {}
+
+    pg.on('dialog', async dialog => { try { await dialog.dismiss(); } catch {} });
+    return pg;
+  }
+
+  // ================================================================
+  //  v9.2: ЧЕЛОВЕЧЕСКОЕ ДВИЖЕНИЕ МЫШИ (Bezier + overshoot + jitter)
+  // ================================================================
+  async _humanMouseMove(pg, fromX, fromY, toX, toY) {
+    const dist = Math.hypot(toX - fromX, toY - fromY);
+    // Fitts's law: больше шагов для дальних расстояний
+    const steps = Math.max(15, Math.min(80, Math.floor(dist / 8) + Math.floor(Math.random() * 10)));
+
+    // Overshoot: 30% шанс проскочить мимо цели
+    const overshoot = Math.random() < 0.3;
+    const ovX = overshoot ? toX + (Math.random() - 0.5) * 20 : toX;
+    const ovY = overshoot ? toY + (Math.random() - 0.5) * 15 : toY;
+
+    // Контрольные точки Безье с увеличенным разбросом
+    const cx1 = fromX + (ovX - fromX) * (0.15 + Math.random() * 0.2) + (Math.random() - 0.5) * 80;
+    const cy1 = fromY + (ovY - fromY) * (0.05 + Math.random() * 0.15) + (Math.random() - 0.5) * 80;
+    const cx2 = fromX + (ovX - fromX) * (0.65 + Math.random() * 0.2) + (Math.random() - 0.5) * 80;
+    const cy2 = fromY + (ovY - fromY) * (0.75 + Math.random() * 0.2) + (Math.random() - 0.5) * 80;
+
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const mt = 1 - t;
+      let x = mt*mt*mt*fromX + 3*mt*mt*t*cx1 + 3*mt*t*t*cx2 + t*t*t*ovX;
+      let y = mt*mt*mt*fromY + 3*mt*mt*t*cy1 + 3*mt*t*t*cy2 + t*t*t*ovY;
+
+      // v9.2: Микро-дрожание (jitter) — рука не идеально стабильна
+      x += (Math.random() - 0.5) * 2;
+      y += (Math.random() - 0.5) * 2;
+
+      await pg.mouse.move(x, y);
+
+      // v9.2: Переменная скорость — медленно в начале/конце, быстро в середине
+      const speedFactor = 4 * t * (1 - t) + 0.3; // парабола
+      const baseDelay = dist > 300 ? 8 : 12;
+      await sleep(baseDelay / speedFactor + Math.random() * 8);
+    }
+
+    // Overshoot correction: если проскочили — медленно вернуться к цели
+    if (overshoot) {
+      await sleep(50 + Math.random() * 100); // hesitation
+      const corrSteps = 5 + Math.floor(Math.random() * 5);
+      for (let i = 1; i <= corrSteps; i++) {
+        const t2 = i / corrSteps;
+        const cx = ovX + (toX - ovX) * t2 + (Math.random() - 0.5) * 1;
+        const cy = ovY + (toY - ovY) * t2 + (Math.random() - 0.5) * 1;
+        await pg.mouse.move(cx, cy);
+        await sleep(15 + Math.random() * 20);
+      }
+    }
+  }
+
+  // ================================================================
+  //  v9.2: ЧЕЛОВЕЧЕСКИЙ СКРОЛЛ (wheel events, рывки, паузы)
+  // ================================================================
+  async _humanScroll(pg, direction = 1) {
+    // Количество "рывков" скролла
+    const bursts = 1 + Math.floor(Math.random() * 3);
+    for (let b = 0; b < bursts; b++) {
+      const chunks = 2 + Math.floor(Math.random() * 4);
+      for (let c = 0; c < chunks; c++) {
+        const delta = direction * (40 + Math.floor(Math.random() * 120));
+        // v9.2: wheel event вместо window.scrollBy
+        await pg.mouse.wheel({ deltaY: delta });
+        // Микро-пауза между чанками
+        await sleep(30 + Math.random() * 80);
+      }
+      // Пауза между "рывками" — как человек прокручивает колёсико
+      if (b < bursts - 1) await sleep(200 + Math.random() * 600);
+    }
+  }
+
+  // ================================================================
+  //  v9.2: ФОНОВЫЕ МИКРО-ДВИЖЕНИЯ МЫШИ (idle fidgeting)
+  // ================================================================
+  async _idleMouseMovement(pg, mouseX, mouseY, durationMs) {
+    const end = Date.now() + durationMs;
+    let x = mouseX, y = mouseY;
+    while (Date.now() < end && !pg.isClosed()) {
+      // Маленькие случайные смещения (как будто рука на мыши)
+      x += (Math.random() - 0.5) * 8;
+      y += (Math.random() - 0.5) * 6;
+      x = Math.max(20, Math.min(1340, x));
+      y = Math.max(20, Math.min(740, y));
+      await pg.mouse.move(x, y);
+      await sleep(300 + Math.random() * 2000); // неравномерные паузы
+    }
+    return { x, y };
+  }
+
+  // ================================================================
+  //  v9.2: ГЕНЕРАЦИЯ FOCUS/BLUR СОБЫТИЙ
+  // ================================================================
+  async _triggerDOMEvents(pg) {
+    try {
+      await pg.evaluate(() => {
+        // Имитируем события которые генерирует реальный браузер
+        const elements = document.querySelectorAll('a, button, input, p, h1, h2, h3, img, div');
+        if (elements.length === 0) return;
+        const el = elements[Math.floor(Math.random() * Math.min(elements.length, 30))];
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0 || rect.top < 0 || rect.top > window.innerHeight) return;
+
+        // mouseover → mouseenter → mousemove → mouseout → mouseleave
+        el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: rect.x + rect.width/2, clientY: rect.y + rect.height/2 }));
+        el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, clientX: rect.x + rect.width/2, clientY: rect.y + rect.height/2 }));
+        setTimeout(() => {
+          el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+          el.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+        }, 200 + Math.random() * 800);
+
+        // Иногда focus/blur на интерактивных элементах
+        if (Math.random() < 0.2 && (el.tagName === 'A' || el.tagName === 'BUTTON' || el.tagName === 'INPUT')) {
+          el.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+          setTimeout(() => el.dispatchEvent(new FocusEvent('blur', { bubbles: false })), 500 + Math.random() * 1500);
+        }
+      });
+    } catch {}
+  }
+
+  // ================================================================
+  //  DISMISS POPUPS — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+  // ================================================================
+  async _dismissPopups(pg) {
+    if (pg.isClosed()) return;
+    try {
+      await pg.evaluate(() => {
+        const closeSels = [
+          '[class*="distribution"] [class*="close"]', '[class*="Distribution"] [class*="Close"]',
+          '[class*="distribution"] [class*="dismiss"]', '[class*="browser-install"] [class*="close"]',
+          '[class*="BrowserInstall"] [class*="Close"]', '[class*="promo"] [class*="close"]',
+          '[class*="Promo"] [class*="Close"]',
+          '.Modal-Close', '.modal__close', '.Popup-Close', '.popup__close',
+          '[data-testid="close"]', '[data-testid="modal-close"]',
+          '[aria-label="Закрыть"]', '[aria-label="Close"]', '[aria-label="close"]',
+          'button[class*="close" i]', 'button[class*="dismiss" i]',
+          '.HeaderDesktop-Close', '.DistributionPopup-Close',
+          '.SmartBanner-Close', '.smart-banner__close',
+          '.YndxBug-Close', '.yndxbug__close',
+          'button[class*="later" i]', 'button[class*="skip" i]',
+          'button[class*="cancel" i]', 'button[class*="reject" i]',
+        ];
+        for (const sel of closeSels) { try { document.querySelectorAll(sel).forEach(el => { if (el.offsetWidth > 0 && el.offsetHeight > 0) el.click(); }); } catch {} }
+        const hideSels = ['[class*="distribution" i]','[class*="Distribution"]','[class*="browser-install" i]','[class*="BrowserInstall"]','[class*="promo-banner" i]','[class*="PromoBanner"]','[class*="SmartBanner"]','[class*="smart-banner"]','[class*="YndxBug"]','[class*="yndxbug"]','.Modal_visible','.Popup_visible','[class*="overlay" i][class*="visible" i]'];
+        for (const sel of hideSels) { try { document.querySelectorAll(sel).forEach(el => { el.style.display = 'none'; el.style.visibility = 'hidden'; }); } catch {} }
+        try { document.body.style.overflow = ''; document.documentElement.style.overflow = ''; } catch {}
+      });
+    } catch {}
+  }
+
+  // ================================================================
+  //  WAIT FOR ANALYTICS — v9.1
+  // ================================================================
+  async _waitForAnalytics(pg, pid) {
+    this.log('info', `⏳ [${pid}] Ожидание счётчиков аналитики...`);
+    try {
+      const result = await pg.evaluate(() => {
+        return new Promise((resolve) => {
+          let checks = 0;
+          const check = () => {
+            checks++;
+            const hasMetrika = !!(window.Ya?.Metrika2 || window.Ya?.Metrika || window.ym ||
+              document.querySelector('script[src*="mc.yandex"]') || document.querySelector('script[src*="metrika"]'));
+            const hasGA = !!(window.gtag || window.ga || window.dataLayer ||
+              document.querySelector('script[src*="googletagmanager"]') || document.querySelector('script[src*="google-analytics"]'));
+            if (hasMetrika || hasGA || checks >= 20) resolve({ metrika: hasMetrika, ga: hasGA, checks });
+            else setTimeout(check, 500);
+          };
+          check();
+        });
+      }).catch(() => ({ metrika: false, ga: false, checks: 0 }));
+      if (result.metrika) this.log('success', `📊 [${pid}] Яндекс.Метрика обнаружена`);
+      if (result.ga) this.log('success', `📊 [${pid}] Google Analytics/GTM обнаружен`);
+      if (!result.metrika && !result.ga) this.log('warn', `⚠️ [${pid}] Счётчики не обнаружены`);
+    } catch (e) { this.log('warn', `⚠️ [${pid}] analytics: ${e.message}`); }
+    await sleep(2000);
+  }
+
+  async _waitForMetrikaBeacon(pg) {
+    try { await pg.evaluate(() => new Promise(resolve => setTimeout(resolve, 3000))); } catch {}
+  }
+
+  // ================================================================
+  //  ЗАДАЧА — v9.2: улучшено поведение
+  // ================================================================
+  async runSearchTask(profile, task, proxy, beh) {
+    let br=null,pg=null;
+    const pid=(profile.id||'').substring(0,6);
+    try {
+      br=await this.openBrowser(proxy);
+      pg=await this.openPage(br,profile,proxy);
+      const engine=task.searchEngine==='both'?(Math.random()>0.5?'yandex':'google'):task.searchEngine;
+      const phrase=task.searchPhrases[0]||'';
+      this.log('info',`🔍 [${pid}] ${engine==='yandex'?'Яндекс':'Google'}: "${phrase}"`);
+
+      const ok = engine==='yandex'
+        ? await this._yandex(pg,phrase,pid)
+        : await this._google(pg,phrase,pid,proxy,profile);
+
+      if(!ok){await this._close(pg,br);return{success:false,error:'Search failed'};}
+
+      await humanSleep(2000, 4000);
+      const found=await this._findTarget(pg,task.targetUrl,task.maxSearchPages||5,engine,pid);
+      if(!found){this.log('warn',`⚠️ [${pid}] Не найден`);await this._close(pg,br);return{success:false,error:'Not found'};}
+
+      await this._waitForAnalytics(pg, pid);
+
+      const currentReferrer = await pg.evaluate(() => document.referrer).catch(() => '');
+      this.log('info', `🔗 [${pid}] document.referrer = "${currentReferrer.substring(0, 100)}"`);
+
+      await humanSleep(1500, 3000);
+      // v9.3: Минимум 30 секунд на сайте для глубокого просмотра (отказ < 15с в Метрике)
+      const dur=Math.max(task.minTimeOnSite+Math.random()*(task.maxTimeOnSite-task.minTimeOnSite),30);
+      // v9.3: Передаём все флаги поведения включая клики
+      await this._browse(pg, dur, {
+        enableScrolling: true,
+        enableMouseMovement: true,
+        enableClicking: true,
+        enablePageReading: true,
+        ...beh,
+      });
+      await this._waitForMetrikaBeacon(pg);
+
+      this._save(pg,profile.id);
+      this.log('success',`✅ [${pid}] ${Math.round(dur)}с на ${task.targetUrl}`);
+      await this._close(pg,br);
+      return{success:true,timeSpent:Math.round(dur),cookies:1,searchEngine:engine,phrase};
+    }catch(e){this.log('error',`❌ [${pid}] ${e.message}`);await this._close(pg,br);return{success:false,error:e.message};}
+  }
+
+  // ================================================================
+  //  РЕФЕРАЛЬНЫЙ — v9.2: клик без goto, улучшенное поведение
+  // ================================================================
+  async visitViaReferral(profile, referral, proxy, beh = {}) {
+    let br = null, pg = null;
+    const pid = (profile.id || '').substring(0, 6);
+    try {
+      br = await this.openBrowser(proxy);
+      pg = await this.openPage(br, profile, proxy);
+      this.log('info', `🔗 [${pid}] Реферал: ${referral.donorUrl} → ${referral.targetDomain}`);
+      await pg.goto(referral.donorUrl, { waitUntil: 'networkidle2', timeout: T }).catch(() => {});
+      await humanSleep(2500, 4500);
+      await this._dismissPopups(pg);
+      if (typeof pg.solveRecaptchas === 'function') { try { await pg.solveRecaptchas(); } catch {} }
+      await humanSleep(1500, 3000);
+      await this._browse(pg, 3 + Math.random() * 7, { ...beh, enableScrolling: true, enableMouseMovement: true, enableClicking: false, enablePageReading: true });
+      let donorScreenshot = null;
+      try { donorScreenshot = await pg.screenshot({ encoding: 'base64', type: 'jpeg', quality: 50 }); } catch {}
+
+      const norm = referral.targetDomain.replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/$/, '').toLowerCase();
+      const linkIndex = await pg.evaluate((selector, norm) => {
+        const unwrap = (h) => { try { const u = new URL(h, location.origin); if (u.pathname === '/url') { const q = u.searchParams.get('q') || u.searchParams.get('url'); if (q) return q; } if (u.pathname.includes('/clck')) { const url = u.searchParams.get('url') || u.searchParams.get('text'); if (url) return url; } } catch {} return h; };
+        if (selector) { const el = document.querySelector(selector); if (el) { const links = Array.from(document.querySelectorAll('a[href]')); const idx = links.indexOf(el); if (idx >= 0) return idx; } }
+        const links = Array.from(document.querySelectorAll('a[href]'));
+        for (let i = 0; i < links.length; i++) { const real = unwrap(links[i].getAttribute('href') || '').replace(/^https?:\/\//, '').replace(/^www\./, '').toLowerCase(); if (real.includes(norm)) return i; }
+        return -1;
+      }, referral.linkSelector || '', norm);
+
+      if (linkIndex < 0) { await this._close(pg, br); return { success: false, error: 'Link not found', donorScreenshot }; }
+
+      await pg.evaluate((idx) => { const link = document.querySelectorAll('a[href]')[idx]; if (link) link.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, linkIndex);
+      await humanSleep(1000, 2500);
+
+      const box = await pg.evaluate((idx) => { const link = document.querySelectorAll('a[href]')[idx]; if (!link) return null; const r = link.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }, linkIndex);
+      if (!box) { await this._close(pg, br); return { success: false, error: 'Box not found' }; }
+
+      const tx = box.x + box.w * (0.2 + Math.random() * 0.6);
+      const ty = box.y + box.h * (0.3 + Math.random() * 0.4);
+      await this._humanMouseMove(pg, 400 + Math.random() * 200, 300 + Math.random() * 100, tx, ty);
+      await humanSleep(300, 800); // hesitation before click
+
+      try {
+        await Promise.all([ pg.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: T }), pg.mouse.click(tx, ty) ]);
+      } catch {
+        try { await Promise.all([ pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: T }), pg.evaluate((idx) => { const l = document.querySelectorAll('a[href]')[idx]; if (l) { l.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); } }, linkIndex) ]); } catch { await pg.evaluate((idx) => { document.querySelectorAll('a[href]')[idx]?.click(); }, linkIndex); await sleep(3000); await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {}); }
+      }
+      try { await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }); } catch {}
+      await humanSleep(1500, 3000);
+      await this._dismissPopups(pg);
+
+      const dur = 5 + Math.random() * 10;
+      await this._browse(pg, dur, { ...beh, enableScrolling: true, enableMouseMovement: true, enablePageReading: true });
+      await this._waitForMetrikaBeacon(pg);
+      let screenshot = null; let finalUrl = pg.url();
+      try { screenshot = await pg.screenshot({ encoding: 'base64', type: 'jpeg', quality: 50 }); } catch {}
+      this._save(pg, profile.id); await this._close(pg, br);
+      return { success: true, timeSpent: Math.round(dur), finalUrl, screenshot, donorScreenshot };
+    } catch (e) { this.log('error', `❌ [${pid}] referral: ${e.message}`); await this._close(pg, br); return { success: false, error: e.message }; }
+  }
+
+  // ================================================================
+  //  ПРЯМОЙ ЗАХОД — v9.2
+  // ================================================================
+  async visitDirect(profile, targetUrl, minTime, maxTime, proxy, beh = {}) {
+    let br = null, pg = null;
+    const pid = (profile.id || '').substring(0, 6);
+    try {
+      br = await this.openBrowser(proxy); pg = await this.openPage(br, profile, proxy);
+      const url = targetUrl.startsWith('http') ? targetUrl : `https://${targetUrl}`;
+      this.log('info', `🔗 [${pid}] Прямой заход: ${url}`);
+      await pg.goto(url, { waitUntil: 'networkidle2', timeout: T }).catch(() => {});
+      await humanSleep(2000, 4000);
+      await this._dismissPopups(pg);
+      if (typeof pg.solveRecaptchas === 'function') { try { await pg.solveRecaptchas(); } catch {} }
+      await this._waitForAnalytics(pg, pid);
+      const dur = Math.max(minTime + Math.random() * (maxTime - minTime), 5);
+      await this._browse(pg, dur, beh);
+      await this._waitForMetrikaBeacon(pg);
+      this._save(pg, profile.id);
+      this.log('success', `✅ [${pid}] Прямой визит ${Math.round(dur)}с`);
+      await this._close(pg, br); return { success: true, timeSpent: Math.round(dur), cookies: 1 };
+    } catch (e) { this.log('error', `❌ [${pid}] direct: ${e.message}`); await this._close(pg, br); return { success: false, error: e.message }; }
+  }
+
+  // ================================================================
+  //  GOOGLE — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+  // ================================================================
+  async _google(pg,phrase,pid,proxy,profile) {
+    const searchUrl=`https://www.google.com/search?q=${encodeURIComponent(phrase)}`;
+    for(let att=0;att<3;att++){
+      this.log('info',`📄 [${pid}] Google ${att+1}/3`);
+      await pg.goto(searchUrl,{waitUntil:'networkidle2',timeout:T}).catch(()=>{});
+      await sleep(3000); await this._dismissPopups(pg);
+      if(pg.url().includes('/sorry')){
+        this.log('info',`🤖 [${pid}] Google sorry`);
+        await this._solveGoogleSorry(pg, proxy, profile);
+        await this._dismissPopups(pg);
+        if(pg.url().includes('/sorry')){
+          await pg.goto(searchUrl,{waitUntil:'networkidle2',timeout:T}).catch(()=>{});
+          await sleep(3000); await this._dismissPopups(pg);
+        }
+      }
+      if(await pg.evaluate(()=>!!(document.querySelector('#search,#rso,.g'))).catch(()=>false)){
+        this.log('info',`📄 [${pid}] Google OK`);return true;
+      }
+    }
+    return false;
+  }
+
+  // ================================================================
+  //  ЯНДЕКС — v9.1: yandex.ru
+  // ================================================================
+  async _yandex(pg,phrase,pid) {
+    const searchUrl=`https://yandex.ru/search/?text=${encodeURIComponent(phrase)}&lr=213`;
+    for(let att=0;att<3;att++){
+      this.log('info',`📄 [${pid}] Яндекс ${att+1}/3`);
+      await pg.goto(searchUrl,{waitUntil:'networkidle2',timeout:T}).catch(()=>{});
+      await sleep(3000); await this._dismissPopups(pg);
+      this.log('info',`📄 [${pid}] URL: ${pg.url().substring(0,80)}`);
+      if(this._isJunk(pg.url())){
+        await pg.goto(searchUrl,{waitUntil:'networkidle2',timeout:T}).catch(()=>{});
+        await sleep(3000); await this._dismissPopups(pg);
+      }
+      if(await this._isYaCaptcha(pg)){
+        this.log('info',`🤖 [${pid}] Яндекс капча`);
+        await this._solveYaCaptcha(pg,searchUrl);
+        await sleep(2000); await this._dismissPopups(pg);
+      }
+      await this._dismissPopups(pg);
+      if(await pg.evaluate(()=>!!(document.querySelector('.serp-list,.serp-item,.OrganicTitle'))).catch(()=>false)){
+        this.log('info',`📄 [${pid}] Яндекс OK`);return true;
+      }
+    }
+    return false;
+  }
+
+  // ================================================================
+  //  Google sorry — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+  // ================================================================
+  async _solveGoogleSorry(pg, proxy, profile) {
+    if (!this.solver) { this.log('error', '❌ Solver не установлен'); return; }
+    try {
+      this.log('info', '⏳ Жду reCAPTCHA...');
+      try { await pg.waitForSelector('[data-sitekey], iframe[src*="recaptcha"]', {timeout:20000}); } catch {}
+      await sleep(3000);
+      const cap = await pg.evaluate(() => {
+        let sitekey = null; let datas = null;
+        const recaptchaEl = document.querySelector('#recaptcha, .g-recaptcha, [data-sitekey]');
+        if (recaptchaEl) { sitekey = recaptchaEl.getAttribute('data-sitekey') || sitekey; datas = recaptchaEl.getAttribute('data-s') || recaptchaEl.getAttribute('datas') || datas; }
+        for (const f of document.querySelectorAll('iframe')) { const src = f.src || ''; if (src.includes('recaptcha')) { const km = src.match(/[?&]k=([^&]+)/); const sm = src.match(/[?&]s=([^&]+)/); if (km) sitekey = km[1]; if (sm) datas = decodeURIComponent(sm[1]); } }
+        return { sitekey, datas };
+      }).catch(() => ({ sitekey: null, datas: null }));
+      if (!cap.sitekey) { this.log('error', '❌ Google sitekey не найден'); return; }
+      this.log('info', `🔑 Google sitekey: ${cap.sitekey.substring(0,30)}`);
+      let cookies = ''; try { cookies = (await pg.cookies()).map(c => `${c.name}=${c.value}`).join('; '); } catch {}
+      let userAgent = profile?.userAgent || ''; if (!userAgent) { try { userAgent = await pg.evaluate(() => navigator.userAgent); } catch {} }
+      const params = { pageurl: pg.url(), googlekey: cap.sitekey };
+      if (cap.datas) params.datas = cap.datas;
+      if (cookies) params.cookies = cookies;
+      if (userAgent) params.userAgent = userAgent;
+      if (proxy?.address) { params.proxy = `${proxy.login ? `${proxy.login}:${proxy.password}@` : ''}${proxy.address}:${proxy.port}`; params.proxytype = (proxy.type || 'http').toUpperCase(); }
+      const res = await this.solver.recaptcha(params);
+      this.log('success', `✅ reCAPTCHA решена (ID: ${res.id})`);
+      await pg.evaluate((tok) => {
+        document.querySelectorAll('#g-recaptcha-response, textarea[name="g-recaptcha-response"], textarea.g-recaptcha-response').forEach(e => { e.value = tok; e.innerHTML = tok; e.style.display = 'block'; });
+        try { if (window.___grecaptcha_cfg?.clients) { Object.values(window.___grecaptcha_cfg.clients).forEach(c => { const f = (o, d = 0) => { if (d > 5 || !o) return; for (const v of Object.values(o)) { if (typeof v === 'function') { try { v(tok); } catch {} } if (typeof v === 'object' && v) f(v, d + 1); } }; f(c); }); } } catch {}
+        try { if (typeof window.submitCallback === 'function') window.submitCallback(tok); } catch {}
+      }, res.data);
+      await sleep(3000);
+      if (pg.url().includes('/sorry')) { await pg.evaluate(() => { const btn = document.querySelector('input[type="submit"], button[type="submit"]'); if (btn) btn.click(); else { const form = document.querySelector('form'); if (form) form.submit(); } }); await sleep(3000); }
+      try { await pg.waitForNavigation({waitUntil:'networkidle2',timeout:20000}); } catch {}
+    } catch (e) { this.log('error', `❌ Google sorry: ${e.message}`); }
+  }
+
+  // ================================================================
+  //  Яндекс капча — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+  // ================================================================
+  async _isYaCaptcha(pg){
+    const url=pg.url();
+    if(url.includes('showcaptcha')||url.includes('checkcaptcha'))return true;
+    return pg.evaluate(()=>!!(document.querySelector('#captcha-container,.SmartCaptcha,.CheckboxCaptcha')||document.querySelector('iframe[src*="smartcaptcha"]')||(document.querySelector('[data-testid="unique-key"]')&&!document.querySelector('input[name="text"]')))).catch(()=>false);
+  }
+  _isJunk(url){ return url.includes('browser.yandex')||url.includes('/soft')||url.includes('download')||url.includes('install')||(url.includes('dzen.ru')&&!url.includes('search')); }
+
+  async _solveYaCaptcha(pg, searchUrl) {
+    try {
+      this.log('info', `🤖 Яндекс капча: ${pg.url().substring(0, 60)}`);
+      await sleep(2000);
+      const captchaType = await pg.evaluate(() => {
+        if (document.querySelector('#checkbox-captcha-form, .CheckboxCaptcha-Button, #js-button')) return 'checkbox';
+        const container = document.querySelector('#captcha-container[data-sitekey]');
+        if (container && container.getAttribute('data-sitekey')) return 'smartcaptcha';
+        return 'unknown';
+      }).catch(() => 'unknown');
+      this.log('info', `📋 Тип капчи: ${captchaType}`);
+      if (captchaType === 'checkbox') {
+        this.log('info', '👆 CheckboxCaptcha...');
+        await pg.evaluate(() => { const btn = document.querySelector('#js-button, .CheckboxCaptcha-Button, input[type="submit"]'); if (btn) btn.click(); });
+        await sleep(2000);
+        try { await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 30000 }); } catch {}
+        await sleep(2000);
+        const afterUrl = pg.url();
+        if (afterUrl.includes('showcaptcha') || afterUrl.includes('checkcaptcha')) {
+          this.log('info', '📄 Вторая капча!');
+          await sleep(5000);
+          try { const html2 = await pg.content(); const bodyIdx = html2.indexOf('<body'); const body2 = bodyIdx > -1 ? html2.substring(bodyIdx, bodyIdx + 3000) : html2.substring(0, 3000); this.log('info', `📄 2nd BODY: ${body2.replace(/\n/g,' ').replace(/\s+/g,' ')}`); } catch {}
+          const hasSitekey = await pg.evaluate(() => { const el = document.querySelector('#captcha-container[data-sitekey]'); if (el) { const k = el.getAttribute('data-sitekey'); if (k) return k; } for (const el2 of document.querySelectorAll('[data-sitekey]')) { const k2 = el2.getAttribute('data-sitekey'); if (k2 && k2.length > 5) return k2; } return null; }).catch(() => null);
+          if (hasSitekey && this.solver) { this.log('info', `🔑 SmartCaptcha sitekey: ${hasSitekey.substring(0,30)}`); await this._solveSmartCaptchaToken(pg, hasSitekey); }
+          else { this.log('info', '🖼️ AdvancedCaptcha...'); await this._solveAdvancedCaptcha(pg); }
+        }
+      } else if (captchaType === 'smartcaptcha' && this.solver) {
+        const sitekey = await pg.evaluate(() => document.querySelector('#captcha-container').getAttribute('data-sitekey')).catch(() => null);
+        if (sitekey) await this._solveSmartCaptchaToken(pg, sitekey);
+      } else { this.log('warn', `⚠️ Неизвестный тип капчи`); }
+    } catch (e) { this.log('error', `❌ solveYaCaptcha: ${e.message}`); }
+    this.log('info', `➡️ goto ${searchUrl.substring(0, 60)}`);
+    await pg.goto(searchUrl, {waitUntil:'networkidle2',timeout:T}).catch(()=>{});
+    await sleep(3000);
+  }
+
+  // AdvancedCaptcha — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+  async _solveAdvancedCaptcha(pg) {
+    if (!this.solver) { this.log('error', '❌ Solver не установлен'); return; }
+    try {
+      const imgData = await pg.evaluate(() => { const mainImg = document.querySelector('.AdvancedCaptcha-ImageWrapper img, .AdvancedCaptcha img:not(.TaskImage)'); const taskImg = document.querySelector('img.TaskImage, .AdvancedCaptcha-SilhouetteTask img'); return { mainSrc: mainImg ? mainImg.src : null, taskSrc: taskImg ? taskImg.src : null }; }).catch(() => ({}));
+      if (!imgData.mainSrc) { this.log('error', '❌ Картинка не найдена'); return; }
+      let mainBase64 = null;
+      try { const mainEl = await pg.$('.AdvancedCaptcha-ImageWrapper img, .AdvancedCaptcha img:not(.TaskImage)'); if (mainEl) mainBase64 = await mainEl.screenshot({ encoding: 'base64', type: 'png' }); } catch {}
+      if (!mainBase64) { mainBase64 = await pg.evaluate((src) => new Promise(r => { const img = new Image(); img.crossOrigin = 'anonymous'; img.onload = () => { const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; c.getContext('2d').drawImage(img, 0, 0); r(c.toDataURL('image/png').split(',')[1]); }; img.onerror = () => r(null); img.src = src; }), imgData.mainSrc).catch(() => null); }
+      if (!mainBase64) { this.log('error', '❌ Не удалось получить картинку'); return; }
+      let taskBase64 = null;
+      if (imgData.taskSrc) { try { const taskEl = await pg.$('img.TaskImage, .AdvancedCaptcha-SilhouetteTask img'); if (taskEl) taskBase64 = await taskEl.screenshot({ encoding: 'base64', type: 'png' }); } catch {} }
+      const coordParams = { body: mainBase64, textinstructions: 'select objects in the order of the instruction' };
+      if (taskBase64) coordParams.imginstructions = taskBase64;
+      const res = await this.solver.coordinates(coordParams);
+      this.log('success', `✅ Coordinates (ID: ${res.id})`);
+      const imgBox = await pg.evaluate(() => { const img = document.querySelector('.AdvancedCaptcha-ImageWrapper img, .AdvancedCaptcha img:not(.TaskImage)'); if (!img) return null; const r = img.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height, natW: img.naturalWidth, natH: img.naturalHeight }; }).catch(() => null);
+      if (imgBox && res.data) {
+        let points = []; if (Array.isArray(res.data)) points = res.data; else if (typeof res.data === 'string') { for (const part of res.data.split(';')) { const xm = part.match(/x=(\d+)/); const ym = part.match(/y=(\d+)/); if (xm && ym) points.push({ x: parseInt(xm[1]), y: parseInt(ym[1]) }); } }
+        const scaleX = imgBox.width / (imgBox.natW || imgBox.width); const scaleY = imgBox.height / (imgBox.natH || imgBox.height);
+        for (const pt of points) { await pg.mouse.click(imgBox.x + pt.x * scaleX, imgBox.y + pt.y * scaleY); await sleep(500); }
+        await sleep(1000);
+        await pg.evaluate(() => { const btn = document.querySelector('#advanced-captcha-form button[type="submit"], #advanced-captcha-form input[type="submit"]'); if (btn) btn.click(); else { const form = document.querySelector('#advanced-captcha-form'); if (form) form.submit(); } });
+        await sleep(3000); try { await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }); } catch {}
+      }
+    } catch (e) { this.log('error', `❌ AdvancedCaptcha: ${e.message}`); }
+  }
+
+  // SmartCaptcha token — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+  async _solveSmartCaptchaToken(pg, sitekey) {
+    if (!this.solver) return;
+    try {
+      const pageurl = pg.url();
+      try { await pg.waitForSelector("iframe[data-testid='checkbox-iframe']", {timeout:15000}); } catch {}
+      const res = await this.solver.yandexSmart({ pageurl, sitekey });
+      this.log('success', `✅ Token (ID: ${res.id})`);
+      await pg.evaluate((answer) => { const inp = document.querySelector("input[data-testid='smart-token']"); if (inp) inp.value = answer; }, res.data);
+      await pg.evaluate(() => { const btn = document.querySelector('button[type="submit"], input[type="submit"], #js-button'); if (btn) btn.click(); else { const f = document.querySelector('form'); if (f) f.submit(); } });
+      await sleep(3000); try { await pg.waitForNavigation({waitUntil:'networkidle2',timeout:15000}); } catch {}
+    } catch (e) { this.log('error', `❌ SmartCaptcha: ${e.message}`); }
+  }
+
+  // ================================================================
+  //  ЦЕЛЕВОЙ САЙТ — v9.2: клик без goto + humanSleep
+  // ================================================================
+  async _findTarget(pg, target, maxPages, engine, pid) {
+    const norm = target.replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/\/$/, '').toLowerCase();
+    this.log('info', `🔍 Ищу: "${norm}" (до ${maxPages} стр.)`);
+    for (let p = 0; p < maxPages; p++) {
+      if (pg.isClosed()) return false;
+      // v9.2: Человеческий скролл
+      for (let i = 0; i < 4; i++) { await this._humanScroll(pg, 1); await humanSleep(800, 2000); }
+      await humanSleep(1500, 3000);
+
+      if (p === 0) {
+        const debugLinks = await pg.evaluate(() => { const found = []; for (const a of document.querySelectorAll('a[href]')) { const h = a.getAttribute('href') || ''; if (h.length > 10 && !h.startsWith('javascript') && !h.startsWith('#')) { const parent = a.closest('.serp-item, .Organic, .g, [data-cid]'); if (parent) found.push(h.substring(0, 120)); } } return found.slice(0, 15); }).catch(() => []);
+        if (debugLinks.length) this.log('info', `📄 Ссылки[стр.1]: ${debugLinks.join(' | ')}`);
+      }
+
+      const linkIndex = await pg.evaluate((norm) => {
+        const unwrap = (h) => { try { const u = new URL(h, location.origin); if (u.pathname === '/url') { const q = u.searchParams.get('q'); if (q) return q; } if (u.pathname.includes('/clck')) { const url = u.searchParams.get('url'); if (url) return url; } } catch {} return h; };
+        const allLinks = document.querySelectorAll('a[href]');
+        for (let i = 0; i < allLinks.length; i++) {
+          const a = allLinks[i]; const real = unwrap(a.getAttribute('href') || '');
+          const rn = real.replace(/^https?:\/\//, '').replace(/^www\./, '').toLowerCase();
+          if (rn.startsWith('google.com/')||rn.startsWith('yandex.ru/')||rn.startsWith('ya.ru/')||rn.includes('webcache.')||rn.includes('translate.google')) continue;
+          if (rn.includes(norm)) { const rect = a.getBoundingClientRect(); if (rect.width > 0 && rect.height > 0) return i; }
+        }
+        return -1;
+      }, norm);
+
+      if (linkIndex >= 0) {
+        this.log('info', `🔗 Стр.${p+1}: найден (индекс ${linkIndex})`);
+
+        // 1. Скролл к ссылке
+        await pg.evaluate((idx) => { document.querySelectorAll('a[href]')[idx]?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, linkIndex);
+        await humanSleep(1000, 2500);
+
+        // 2. Позиция
+        const box = await pg.evaluate((idx) => { const l = document.querySelectorAll('a[href]')[idx]; if (!l) return null; const r = l.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }, linkIndex);
+
+        if (box) {
+          const tx = box.x + box.w * (0.15 + Math.random() * 0.7);
+          const ty = box.y + box.h * (0.25 + Math.random() * 0.5);
+
+          // 3. v9.2: Движение с overshoot + jitter
+          await this._humanMouseMove(pg, 300 + Math.random() * 400, 200 + Math.random() * 200, tx, ty);
+          await humanSleep(200, 600); // hesitation
+
+          // 4. Hover
+          await pg.mouse.move(tx, ty);
+          await humanSleep(150, 400);
+
+          // 5. v9.2: Генерируем mouseover/mouseenter на ссылке
+          await this._triggerDOMEvents(pg);
+
+          // 6. Клик + waitForNavigation (БЕЗ goto)
+          const serpUrl = pg.url();
+          this.log('info', `👆 [${pid}] Клик...`);
+
+          try {
+            await Promise.all([ pg.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: T }), pg.mouse.click(tx, ty) ]);
+          } catch (navErr) {
+            this.log('warn', `⚠️ [${pid}] nav: ${navErr.message}`);
+            const pages = await pg.browser().pages();
+            if (pages.length > 1) { this.log('info', `📄 [${pid}] Новая вкладка`); }
+            else {
+              try { await Promise.all([ pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: T }), pg.evaluate((idx) => { const l = document.querySelectorAll('a[href]')[idx]; if (l) l.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); }, linkIndex) ]); }
+              catch { await pg.evaluate((idx) => { document.querySelectorAll('a[href]')[idx]?.click(); }, linkIndex); await sleep(3000); await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {}); }
+            }
+          }
+          try { await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }); } catch {}
+        } else {
+          await pg.evaluate((idx) => { document.querySelectorAll('a[href]')[idx]?.click(); }, linkIndex);
+          await sleep(3000); await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }).catch(() => {});
+        }
+
+        await humanSleep(1500, 3000);
+        await this._dismissPopups(pg);
+        this.log('info', `📄 [${pid}] На сайте: ${pg.url().substring(0, 80)}`);
+        return true;
+      }
+
+      this.log('info', `📄 Стр.${p+1}: не найден`);
+      if (p < maxPages - 1) {
+        const nx = await pg.evaluate(e => { const sels = e === 'yandex' ? ['a.pager__item_kind_next','[data-fast-name="next"]','a[aria-label*="Следующая"]'] : ['#pnnext','a[aria-label="Next"]']; for (const s of sels) { const b = document.querySelector(s); if (b) { b.click(); return true; } } return false; }, engine);
+        if (!nx) return false;
+        await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: T }).catch(() => {});
+        await humanSleep(1500, 3000); await this._dismissPopups(pg);
+      }
+    }
+    return false;
+  }
+
+  // ================================================================
+  //  v9.3: ПОВЕДЕНИЕ НА САЙТЕ — ПОЛНАЯ ПЕРЕРАБОТКА
+  //
+  //  Причины 100% роботности:
+  //  - Нет реального скролла (scrollBy не видим для Метрики)
+  //  - Нет кликов по внутренним ссылкам (глубина = 1 = отказ)
+  //  - Нет реальных DOM-событий scroll/wheel/pointerdown/pointerup
+  //  - Слишком ровное поведение без пауз и ускорений
+  //
+  //  Решение:
+  //  1. Скролл через evaluate + dispatchEvent(WheelEvent) + scrollTo
+  //  2. Клики по внутренним ссылкам (2-4 страницы за визит)
+  //  3. Полный цикл pointer/mouse events при каждом действии
+  //  4. Неравномерные паузы с нормальным распределением
+  // ================================================================
+  async _browse(pg, sec, s = {}) {
+    const end = Date.now() + sec * 1000;
+    let mouseX = 300 + Math.random() * 400;
+    let mouseY = 200 + Math.random() * 200;
+    let pagesVisited = 0;
+    const maxInternalPages = 2 + Math.floor(Math.random() * 3); // 2-4 подстраницы
+    let totalScrolled = 0;
+    const startUrl = pg.url();
+    const startHost = (() => { try { return new URL(startUrl).hostname; } catch { return ''; } })();
+
+    this.log('info', `🖱️ Начинаю поведение: ${Math.round(sec)}с, до ${maxInternalPages} переходов`);
+
+    while (Date.now() < end && !pg.isClosed()) {
+      try {
+        const timeLeft = (end - Date.now()) / 1000;
+        if (timeLeft < 2) break;
+
+        await this._dismissPopups(pg);
+
+        // Фаза 1: Скролл вниз с чтением (50-70% страницы)
+        const scrollPhase = Math.random();
+
+        if (scrollPhase < 0.35 && s.enableScrolling !== false) {
+          // === ГЛУБОКИЙ СКРОЛЛ с чтением ===
+          const scrollAmount = 200 + Math.floor(Math.random() * 400);
+          await this._realScroll(pg, scrollAmount);
+          totalScrolled += scrollAmount;
+
+          // Пауза чтения после скролла (как человек читает блок)
+          const readPause = gaussRandom(2500, 1500);
+          const idlePos = await this._idleMouseMovement(pg, mouseX, mouseY, Math.min(readPause, (end - Date.now())));
+          mouseX = idlePos.x; mouseY = idlePos.y;
+
+        } else if (scrollPhase < 0.55 && s.enableMouseMovement !== false) {
+          // === ДВИЖЕНИЕ МЫШИ К СЛУЧАЙНОМУ ЭЛЕМЕНТУ ===
+          const elPos = await pg.evaluate(() => {
+            const els = document.querySelectorAll('p, h2, h3, img, article, section, div.content, div.article, main');
+            const visible = Array.from(els).filter(el => {
+              const r = el.getBoundingClientRect();
+              return r.width > 50 && r.height > 20 && r.top > -100 && r.top < window.innerHeight + 100;
+            });
+            if (!visible.length) return null;
+            const el = visible[Math.floor(Math.random() * visible.length)];
+            const r = el.getBoundingClientRect();
+            return { x: r.x + r.width * (0.1 + Math.random() * 0.8), y: r.y + r.height * (0.1 + Math.random() * 0.8) };
+          }).catch(() => null);
+
+          if (elPos) {
+            await this._humanMouseMove(pg, mouseX, mouseY, elPos.x, elPos.y);
+            mouseX = elPos.x; mouseY = elPos.y;
+            // Генерируем полный цикл pointer/mouse событий
+            await this._firePointerEvents(pg, mouseX, mouseY);
+            await humanSleep(300, 1200);
+          } else {
+            // Случайное движение
+            const tx = 80 + Math.random() * 1200; const ty = 80 + Math.random() * 600;
+            await this._humanMouseMove(pg, mouseX, mouseY, tx, ty);
+            mouseX = tx; mouseY = ty;
+            await humanSleep(200, 800);
+          }
+
+        } else if (scrollPhase < 0.70 && s.enableClicking !== false && pagesVisited < maxInternalPages && timeLeft > 15) {
+          // === КЛИК ПО ВНУТРЕННЕЙ ССЫЛКЕ (переход на подстраницу) ===
+          const clicked = await this._clickInternalLink(pg, mouseX, mouseY, startHost);
+          if (clicked) {
+            pagesVisited++;
+            this.log('info', `📄 Переход ${pagesVisited}/${maxInternalPages}: ${pg.url().substring(0, 70)}`);
+            totalScrolled = 0; // Сброс скролла на новой странице
+
+            // Ждём загрузку новой страницы
+            await humanSleep(2000, 4000);
+            await this._dismissPopups(pg);
+
+            // Скриншот новой страницы
+            try { this.onScreenshot(await pg.screenshot({ encoding: 'base64', quality: 25, type: 'jpeg' })); } catch {}
+
+            // Читаем новую страницу: скролл + паузы
+            const readNewPage = 5 + Math.random() * 10;
+            const readEnd = Math.min(Date.now() + readNewPage * 1000, end);
+            while (Date.now() < readEnd && !pg.isClosed()) {
+              await this._realScroll(pg, 150 + Math.floor(Math.random() * 300));
+              const rp = gaussRandom(2000, 1000);
+              const idp = await this._idleMouseMovement(pg, mouseX, mouseY, Math.min(rp, readEnd - Date.now()));
+              mouseX = idp.x; mouseY = idp.y;
+              if (Math.random() < 0.3) await this._firePointerEvents(pg, mouseX, mouseY);
+            }
+          } else {
+            // Не нашли ссылку — просто скроллим
+            await this._realScroll(pg, 200 + Math.floor(Math.random() * 300));
+            await humanSleep(1000, 3000);
+          }
+
+        } else if (scrollPhase < 0.85) {
+          // === ПАУЗА "ЧТЕНИЯ" с микро-движениями мыши ===
+          const readTime = gaussRandom(3500, 2000);
+          const pos = await this._idleMouseMovement(pg, mouseX, mouseY, Math.min(readTime, (end - Date.now())));
+          mouseX = pos.x; mouseY = pos.y;
+
+          // Иногда генерируем DOM-события во время чтения
+          if (Math.random() < 0.4) await this._triggerDOMEvents(pg);
+
+        } else {
+          // === НЕБОЛЬШОЙ СКРОЛЛ ВВЕРХ (человек перечитывает) ===
+          if (totalScrolled > 500 && Math.random() < 0.4) {
+            await this._realScroll(pg, -(100 + Math.floor(Math.random() * 200)));
+            await humanSleep(800, 2000);
+          } else {
+            await humanSleep(500, 1500);
+          }
+        }
+
+        // Скриншот (редко)
+        if (Math.random() < 0.15) {
+          try { this.onScreenshot(await pg.screenshot({ encoding: 'base64', quality: 25, type: 'jpeg' })); } catch {}
+        }
+      } catch { break; }
+    }
+
+    this.log('info', `🖱️ Поведение завершено: ${pagesVisited} переходов, ${totalScrolled}px прокручено`);
+  }
+
+  // ================================================================
+  //  v9.3: РЕАЛЬНЫЙ СКРОЛЛ — генерирует настоящие DOM-события
+  //
+  //  Метрика отслеживает:
+  //  - scroll event на document/window
+  //  - wheel event (WheelEvent)
+  //  - scrollTop / scrollY изменения
+  //  Простой pg.mouse.wheel() или evaluate(scrollBy) может НЕ
+  //  генерировать все нужные события.
+  // ================================================================
+  async _realScroll(pg, amount) {
+    if (pg.isClosed()) return;
+    const absAmount = Math.abs(amount);
+    const direction = amount > 0 ? 1 : -1;
+    const chunks = 3 + Math.floor(Math.random() * 5); // 3-7 рывков
+    let scrolled = 0;
+
+    for (let c = 0; c < chunks && scrolled < absAmount; c++) {
+      const chunkSize = Math.min(
+        30 + Math.floor(Math.random() * 80),
+        absAmount - scrolled
+      );
+      const delta = direction * chunkSize;
+
+      // Генерируем настоящий WheelEvent + scroll через evaluate
+      await pg.evaluate((d) => {
+        // 1. WheelEvent — как от колеса мыши
+        const wheelEvent = new WheelEvent('wheel', {
+          deltaY: d, deltaX: 0, deltaMode: 0,
+          bubbles: true, cancelable: true, composed: true,
+          clientX: 400 + Math.random() * 500,
+          clientY: 300 + Math.random() * 200,
+        });
+        document.dispatchEvent(wheelEvent);
+        window.dispatchEvent(wheelEvent);
+
+        // 2. scrollBy — реальная прокрутка
+        window.scrollBy({ top: d, behavior: 'auto' });
+
+        // 3. scroll event — на случай если scrollBy его не сгенерировал
+        try {
+          const scrollEvent = new Event('scroll', { bubbles: true });
+          document.dispatchEvent(scrollEvent);
+          window.dispatchEvent(scrollEvent);
+        } catch {}
+      }, delta);
+
+      scrolled += chunkSize;
+
+      // Микро-пауза между чанками (как вращение колёсика)
+      await sleep(20 + Math.random() * 60);
+
+      // Иногда более длинная пауза (палец отпустил колёсико)
+      if (Math.random() < 0.2 && c < chunks - 1) {
+        await sleep(150 + Math.random() * 400);
+      }
+    }
+  }
+
+  // ================================================================
+  //  v9.3: КЛИК ПО ВНУТРЕННЕЙ ССЫЛКЕ САЙТА
+  //
+  //  Находит безопасную внутреннюю ссылку (тот же домен),
+  //  двигает мышь, наводит, кликает, ждёт навигацию.
+  //  Увеличивает глубину просмотра — ключевой фактор для Метрики.
+  // ================================================================
+  async _clickInternalLink(pg, mouseX, mouseY, siteHost) {
+    if (pg.isClosed()) return false;
+    try {
+      // Находим все внутренние ссылки (тот же домен, видимые, не nofollow)
+      const linkData = await pg.evaluate((host) => {
+        const links = Array.from(document.querySelectorAll('a[href]'));
+        const candidates = [];
+
+        for (const link of links) {
+          const href = link.getAttribute('href') || '';
+          if (!href || href === '#' || href.startsWith('javascript:') || href.startsWith('mailto:') || href.startsWith('tel:')) continue;
+
+          // Определяем внутренняя ли ссылка
+          let isInternal = false;
+          try {
+            const url = new URL(href, location.origin);
+            isInternal = url.hostname === host || url.hostname === location.hostname;
+            // Пропускаем якоря, файлы, логин-формы
+            if (url.pathname === location.pathname) continue; // та же страница
+            if (/\.(pdf|doc|zip|rar|exe|jpg|png|gif|svg|css|js)$/i.test(url.pathname)) continue;
+            if (/login|logout|register|auth|admin|cart|checkout/i.test(url.pathname)) continue;
+          } catch {
+            // Относительная ссылка — считаем внутренней
+            if (href.startsWith('/') && !href.startsWith('//')) isInternal = true;
+          }
+
+          if (!isInternal) continue;
+
+          // Проверяем видимость
+          const rect = link.getBoundingClientRect();
+          if (rect.width < 20 || rect.height < 10) continue;
+          if (rect.top < -50 || rect.top > window.innerHeight + 50) continue;
+
+          // Не пустые ссылки
+          const text = (link.textContent || '').trim();
+          if (text.length < 2 && !link.querySelector('img')) continue;
+
+          candidates.push({
+            index: links.indexOf(link),
+            x: rect.x + rect.width * (0.1 + Math.random() * 0.8),
+            y: rect.y + rect.height * (0.2 + Math.random() * 0.6),
+            text: text.substring(0, 50),
+            href: href.substring(0, 100),
+          });
+        }
+
+        if (candidates.length === 0) return null;
+
+        // Предпочитаем ссылки в контентной зоне (не хедер/футер)
+        const contentLinks = candidates.filter(c => c.y > 100 && c.y < window.innerHeight - 100);
+        const pool = contentLinks.length > 0 ? contentLinks : candidates;
+
+        return pool[Math.floor(Math.random() * pool.length)];
+      }, siteHost);
+
+      if (!linkData) return false;
+
+      this.log('info', `🔗 Внутренняя ссылка: "${linkData.text}" → ${linkData.href}`);
+
+      // Скролл к ссылке если она далеко
+      if (linkData.y < 0 || linkData.y > 600) {
+        await this._realScroll(pg, linkData.y - 300);
+        await humanSleep(500, 1000);
+        // Пересчитываем позицию после скролла
+        const newPos = await pg.evaluate((idx) => {
+          const allLinks = document.querySelectorAll('a[href]');
+          if (idx >= allLinks.length) return null;
+          const r = allLinks[idx].getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        }, linkData.index);
+        if (newPos) { linkData.x = newPos.x; linkData.y = newPos.y; }
+      }
+
+      // Движение мыши к ссылке (overshoot + jitter)
+      await this._humanMouseMove(pg, mouseX, mouseY, linkData.x, linkData.y);
+      await humanSleep(200, 500);
+
+      // Hover — генерируем полный цикл событий
+      await this._firePointerEvents(pg, linkData.x, linkData.y);
+      await humanSleep(150, 400);
+
+      // Клик + навигация
+      try {
+        await Promise.all([
+          pg.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 15000 }),
+          pg.mouse.click(linkData.x, linkData.y),
+        ]);
+      } catch {
+        // Fallback — клик через JS
+        try {
+          await Promise.all([
+            pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 15000 }),
+            pg.evaluate((idx) => {
+              const links = document.querySelectorAll('a[href]');
+              if (idx < links.length) links[idx].click();
+            }, linkData.index),
+          ]);
+        } catch {
+          return false;
+        }
+      }
+
+      // Ждём полную загрузку
+      try { await pg.waitForNavigation({ waitUntil: 'networkidle2', timeout: 10000 }); } catch {}
+
+      return true;
+    } catch (e) {
+      this.log('warn', `⚠️ clickInternal: ${e.message}`);
+      return false;
+    }
+  }
+
+  // ================================================================
+  //  v9.3: ПОЛНЫЙ ЦИКЛ POINTER/MOUSE СОБЫТИЙ
+  //
+  //  Реальный браузер генерирует эту последовательность:
+  //  pointerover → pointerenter → mouseover → mouseenter →
+  //  pointermove → mousemove → pointerdown → mousedown →
+  //  pointerup → mouseup → click
+  //
+  //  Метрика и антибот-системы проверяют наличие этих событий.
+  // ================================================================
+  async _firePointerEvents(pg, x, y) {
+    if (pg.isClosed()) return;
+    try {
+      await pg.evaluate((cx, cy) => {
+        const target = document.elementFromPoint(cx, cy);
+        if (!target) return;
+
+        const opts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, screenX: cx, screenY: cy, button: 0, buttons: 0 };
+
+        // Hover sequence
+        target.dispatchEvent(new PointerEvent('pointerover', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+        target.dispatchEvent(new PointerEvent('pointerenter', { ...opts, pointerId: 1, pointerType: 'mouse', bubbles: false }));
+        target.dispatchEvent(new MouseEvent('mouseover', opts));
+        target.dispatchEvent(new MouseEvent('mouseenter', { ...opts, bubbles: false }));
+
+        // Move
+        target.dispatchEvent(new PointerEvent('pointermove', { ...opts, pointerId: 1, pointerType: 'mouse' }));
+        target.dispatchEvent(new MouseEvent('mousemove', opts));
+      }, x, y);
+    } catch {}
+  }
+
+  // ================================================================
+  //  v9.3: ПОЛНЫЙ ЦИКЛ CLICK-СОБЫТИЙ (для внутренних кликов)
+  // ================================================================
+  async _fireClickEvents(pg, x, y) {
+    if (pg.isClosed()) return;
+    try {
+      await pg.evaluate((cx, cy) => {
+        const target = document.elementFromPoint(cx, cy);
+        if (!target) return;
+
+        const opts = { bubbles: true, cancelable: true, composed: true, clientX: cx, clientY: cy, screenX: cx, screenY: cy, button: 0 };
+
+        target.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1, pointerType: 'mouse', buttons: 1 }));
+        target.dispatchEvent(new MouseEvent('mousedown', { ...opts, buttons: 1 }));
+
+        setTimeout(() => {
+          target.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 1, pointerType: 'mouse', buttons: 0 }));
+          target.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
+          target.dispatchEvent(new MouseEvent('click', opts));
+        }, 50 + Math.random() * 100);
+      }, x, y);
+    } catch {}
+  }
+
+  // ================================================================
+  //  НАГУЛ — БЕЗ ИЗМЕНЕНИЙ (v9.0)
+  // ================================================================
+  async warmupProfile(profile,sites,proxy){
+    let br=null,pg=null;
+    try{
+      br=await this.openBrowser(proxy);pg=await this.openPage(br,profile,proxy);let c=0;
+      for(const s of sites){
+        try{
+          await pg.goto(s.startsWith('http')?s:`https://${s}`,{waitUntil:'networkidle2',timeout:T});
+          if(typeof pg.solveRecaptchas==='function')try{await pg.solveRecaptchas();}catch{}
+          await this._browse(pg,8+Math.random()*12,{enableScrolling:true,enableMouseMovement:true,enablePageReading:true});
+          c++;
+        }catch(e){this.log('warn',`⚠️ ${s}: ${e.message}`);}
+      }
+      this._save(pg,profile.id);await this._close(pg,br);return{success:true,cookies:c};
+    }catch(e){await this._close(pg,br);return{success:false,error:e.message};}
+  }
+
+  // ================================================================
+  //  УТИЛИТЫ
+  // ================================================================
+  async _close(p,b){try{if(p&&!p.isClosed())await p.close();}catch{}try{if(b)await b.close();}catch{}}
+  _save(pg,id){if(!id||pg.isClosed())return;pg.cookies().then(c=>{try{fs.writeFileSync(path.join(this.store,`${id}.json`),JSON.stringify(c,null,2));}catch{}}).catch(()=>{});}
+
+  static async checkProxy(proxy){
+    let b=null;
+    try{
+      const pp=require('puppeteer');
+      const a=['--no-sandbox','--disable-setuid-sandbox','--disable-dev-shm-usage','--disable-gpu'];
+      if(proxy?.address)a.push(`--proxy-server=${proxy.type||'http'}://${proxy.address}:${proxy.port}`);
+      const t=Date.now();b=await pp.launch({headless:true,args:a,defaultViewport:{width:800,height:600}});
+      const pg=await b.newPage();if(proxy.login)await pg.authenticate({username:proxy.login,password:proxy.password});
+      await pg.goto('https://httpbin.org/ip',{waitUntil:'networkidle2',timeout:20000});
+      const m=(await pg.content()).match(/"origin":\s*"([^"]+)"/);
+      await b.close().catch(()=>{});return{success:true,ip:m?m[1].split(',')[0].trim():null,latency:Date.now()-t};
+    }catch(e){if(b)await b.close().catch(()=>{});return{success:false,error:e.message};}
+  }
+}
+
+module.exports = { BrowserAutomation };

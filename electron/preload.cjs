@@ -1,6 +1,9 @@
 /**
- * TrafficBot Pro v3.0 — Preload Script
- * ЗАМЕНИТЬ: electron/preload.cjs
+ * TrafficBot Pro v4.0 — Preload Script
+ *
+ * ✅ Добавлены методы для TopvisorPanel v4.0:
+ *    getTopvisorProjects, getTopvisorSummary, getTopvisorHistory,
+ *    getTopvisorKeywords, getTopvisorCheckerPrice, topvisorCheckOnDemand
  */
 const { contextBridge, ipcRenderer } = require('electron');
 
@@ -29,8 +32,34 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // RuCaptcha
   getRuCaptchaBalance: (apiKey) => ipcRenderer.invoke('get-rucaptcha-balance', apiKey),
 
-  // Topvisor
+  // ================================================================
+  // Topvisor — НОВЫЕ методы для TopvisorPanel v4.0
+  // ================================================================
+
+  // Баланс
   getTopvisorBalance: (userId, apiKey) => ipcRenderer.invoke('get-topvisor-balance', userId, apiKey),
+
+  // Проекты (с регионами и searchers)
+  getTopvisorProjects: (userId, apiKey) => ipcRenderer.invoke('get-topvisor-projects', userId, apiKey),
+
+  // Сводка позиций (Summary: ТОП-3/10/30, средняя позиция, keywords с positionsData)
+  getTopvisorSummary: (userId, apiKey, projectId, date) => ipcRenderer.invoke('get-topvisor-summary', userId, apiKey, projectId, date),
+
+  // История проверок (список дат за последние N дней)
+  getTopvisorHistory: (userId, apiKey, projectId, daysBack) => ipcRenderer.invoke('get-topvisor-history', userId, apiKey, projectId, daysBack),
+
+  // Ключевые слова проекта
+  getTopvisorKeywords: (userId, apiKey, projectId) => ipcRenderer.invoke('get-topvisor-keywords', userId, apiKey, projectId),
+
+  // Стоимость проверки позиций
+  getTopvisorCheckerPrice: (userId, apiKey, projectId, regionsIndexes) => ipcRenderer.invoke('get-topvisor-checker-price', userId, apiKey, projectId, regionsIndexes),
+
+  // Запуск проверки позиций on-demand
+  topvisorCheckOnDemand: (userId, apiKey, projectId, keywordIds, regionsIndexes) => ipcRenderer.invoke('topvisor-check-on-demand', userId, apiKey, projectId, keywordIds, regionsIndexes),
+
+  // ================================================================
+  // Topvisor — старые методы (обратная совместимость)
+  // ================================================================
   topvisorGetProjects: (userId, apiKey) => ipcRenderer.invoke('topvisor-get-projects', userId, apiKey),
   topvisorGetPositions: (params) => ipcRenderer.invoke('topvisor-get-positions', params),
   topvisorCheckPositions: (params) => ipcRenderer.invoke('topvisor-check-positions', params),
@@ -38,15 +67,6 @@ contextBridge.exposeInMainWorld('electronAPI', {
 
   // WhatIsMyBrowser
   validateUserAgent: (apiKey, userAgent) => ipcRenderer.invoke('validate-user-agent', apiKey, userAgent),
-  validateUserAgentsBatch: (apiKey, userAgents) => ipcRenderer.invoke('validate-user-agents-batch', apiKey, userAgents),
-
-  // WhatIsMyBrowser — индивидуальная валидация UA профиля
-  validateUserAgentDetailed: (apiKey, userAgent, thresholds) =>
-    ipcRenderer.invoke('whatismybrowser-validate-ua', { apiKey, userAgent, thresholds }),
-
-  // WhatIsMyBrowser — информация об аккаунте/баланс запросов
-  getWhatIsMyBrowserAccount: (apiKey) =>
-    ipcRenderer.invoke('whatismybrowser-account', apiKey),
 
   // Антидетект проверка
   checkAntidetect: (params) => ipcRenderer.invoke('check-antidetect', params),
@@ -69,4 +89,4 @@ contextBridge.exposeInMainWorld('electronAPI', {
   removeAutomationListeners: () => { listeners.log = []; listeners.screenshot = []; listeners.action = []; },
 });
 
-console.log('TrafficBot Pro v3.0 — Preload loaded');
+console.log('TrafficBot Pro v4.0 — Preload loaded');

@@ -1,14 +1,16 @@
 /**
- * main.cjs v3.1 — Electron Main Process
+ * main.cjs v4.0 — Electron Main Process
  *
- * ИСПРАВЛЕНО v3.1:
- * - Topvisor API: правильные endpoints (edit/positions_2/checker/go вместо get/.../start)
- * - Все Topvisor методы проверены по документации https://topvisor.com/api/v2-services/
+ * ИСПРАВЛЕНО v4.0:
+ * - Topvisor API: используется TopvisorAPI класс с динамическими regions_indexes
+ * - Все методы для нового TopvisorPanel (Summary, History, CheckerPrice, OnDemand)
+ * - regions_indexes берутся из данных проекта, а не хардкодом
  */
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { BrowserAutomation } = require('./browser-automation.cjs');
+const { TopvisorAPI } = require('./topvisor-api.cjs');
 
 let mainWindow = null;
 let automation = null;
@@ -23,46 +25,13 @@ async function gf() {
 }
 
 // ================================================================
-//  Topvisor API helper
-//  Документация: https://topvisor.com/api/v2-services/
+//  Topvisor API — кэш экземпляров
 // ================================================================
-// v3.7: Topvisor API helper — trailing slash обязателен!
-async function topvisorRequest(userId, apiKey, method, params = {}) {
-  const f = await gf();
-  // SDK Topvisor использует trailing slash: /get/projects_2/projects/
-  const path = method.endsWith('/') ? method : method + '/';
-  const url = `https://api.topvisor.com/v2/json/${path}`;
-  const body = { ...params };
-
-  // Добавляем project_id в filters если указан projectId
-  if (params.projectId) {
-    body.filters = [{ name: 'id', operator: 'EQUALS', values: [params.projectId] }];
-    delete body.projectId;
-  }
-
-  console.log(`[TV] ${path} →`, JSON.stringify(body).substring(0, 200));
-
-  const res = await f(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `bearer ${apiKey}`,
-      'User-Id': String(userId),
-    },
-    body: JSON.stringify(body),
-  });
-
-  const text = await res.text();
-  console.log(`[TV] ${res.status} ${text.substring(0, 300)}`);
-
-  let data;
-  try { data = JSON.parse(text); } catch { return { success: false, error: `Invalid JSON: ${text.substring(0, 100)}` }; }
-
-  if (data.errors && data.errors.length > 0) {
-    return { success: false, error: data.errors.map(e => e.string || e.message || JSON.stringify(e)).join('; ') };
-  }
-
-  return { success: true, result: data.result };
+const _tvInstances = {};
+function getTV(userId, apiKey) {
+  const key = `${userId}:${apiKey}`;
+  if (!_tvInstances[key]) _tvInstances[key] = new TopvisorAPI(userId, apiKey);
+  return _tvInstances[key];
 }
 
 // ================================================================
@@ -216,233 +185,107 @@ ipcMain.handle('validate-user-agent', async (_, apiKey, userAgent) => {
 });
 
 // ================================================================
-//  TOPVISOR API — v3.2 ИСПРАВЛЕНО
+//  TOPVISOR API v4.0 — через TopvisorAPI класс
 //
-//  Правильные endpoints (https://topvisor.com/api/v2-services/):
-//  - Баланс:           get/bank_2/info            ← ИСПРАВЛЕНО (было get/user/balance)
-//  - Проекты:          get/projects_2/projects     (с show_searchers_and_regions)
-//  - Ключевые слова:   get/keywords_2/keywords     (project_id напрямую)
-//  - Позиции:          get/positions_2/history      ← ИСПРАВЛЕНО (было summary)
-//  - Запуск проверки:  edit/positions_2/checker/go  ← ИСПРАВЛЕНО (было get/.../start)
+//  Все regions_indexes берутся ДИНАМИЧЕСКИ из проекта!
+//  Старые хендлеры (topvisor-get-projects, topvisor-get-positions,
+//  topvisor-check-positions, topvisor-get-keywords) сохранены
+//  для обратной совместимости.
 //
-//  regions_indexes: индексы берутся из данных проекта (searchers→regions)
-//  project_id: передаётся напрямую для history/keywords, через filters для checker/go
+//  НОВЫЕ хендлеры для TopvisorPanel v4.0:
+//  - get-topvisor-projects    → TopvisorAPI.getProjects()
+//  - get-topvisor-summary     → TopvisorAPI.getProjectSummary()
+//  - get-topvisor-history     → TopvisorAPI.getCheckHistory()
+//  - get-topvisor-keywords    → TopvisorAPI.getKeywords()
+//  - get-topvisor-checker-price → TopvisorAPI.getCheckerPrice()
+//  - topvisor-check-on-demand → TopvisorAPI.checkPositionOnDemand()
 // ================================================================
 
-// Баланс — через сервис bank_2 с запросом нужных полей
+// Баланс — через TopvisorAPI.getBalance()
 ipcMain.handle('get-topvisor-balance', async (_, userId, apiKey) => {
   try {
-    const f = await gf();
-    // Пробуем get/bank_2/info с fields
-    const res = await f('https://api.topvisor.com/v2/json/get/bank_2/info/', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `bearer ${apiKey}`, 'User-Id': String(userId) },
-      body: JSON.stringify({ fields: ['balance_all', 'balance_personal', 'balance_bonus', 'balance_plan'] }),
-    });
-    const text = await res.text();
-    console.log(`[TV] bank_2/info → ${text.substring(0, 300)}`);
-    const data = JSON.parse(text);
-
-    // Если result — объект с балансом
-    if (data.result && typeof data.result === 'object' && !Array.isArray(data.result)) {
-      const bal = data.result.balance_all ?? data.result.balance_personal ?? 0;
-      return { success: true, balance: typeof bal === 'number' ? bal : parseFloat(bal) || 0 };
-    }
-
-    // Если result — массив с одним элементом
-    if (Array.isArray(data.result) && data.result.length > 0) {
-      const item = data.result[0];
-      const bal = item.balance_all ?? item.balance_personal ?? 0;
-      return { success: true, balance: typeof bal === 'number' ? bal : parseFloat(bal) || 0 };
-    }
-
-    // Если пустой результат — пробуем без fields
-    if (Array.isArray(data.result) && data.result.length === 0) {
-      const res2 = await f('https://api.topvisor.com/v2/json/get/bank_2/info/', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `bearer ${apiKey}`, 'User-Id': String(userId) },
-        body: JSON.stringify({}),
-      });
-      const text2 = await res2.text();
-      console.log(`[TV] bank_2/info (no fields) → ${text2.substring(0, 300)}`);
-      const data2 = JSON.parse(text2);
-      if (data2.result && typeof data2.result === 'object' && !Array.isArray(data2.result)) {
-        const bal2 = data2.result.balance_all ?? data2.result.balance_personal ?? 0;
-        return { success: true, balance: typeof bal2 === 'number' ? bal2 : parseFloat(bal2) || 0 };
-      }
-      if (Array.isArray(data2.result) && data2.result.length > 0) {
-        const item2 = data2.result[0];
-        return { success: true, balance: parseFloat(item2.balance_all ?? item2.balance_personal ?? 0) || 0 };
-      }
-    }
-
-    return { success: true, balance: 0 };
+    const tv = getTV(userId, apiKey);
+    return await tv.getBalance();
   } catch (e) { return { success: false, error: e.message }; }
 });
 
-// Список проектов — с данными searchers и regions (нужны для regions_indexes)
+// ✅ НОВОЕ: Проекты через TopvisorAPI (с регионами)
+ipcMain.handle('get-topvisor-projects', async (_, userId, apiKey) => {
+  try {
+    const tv = getTV(userId, apiKey);
+    return await tv.getProjects();
+  } catch (e) { return { success: false, error: e.message }; }
+});
+
+// ✅ НОВОЕ: Сводка позиций (Summary с ТОП-3/10/30 + средняя позиция)
+ipcMain.handle('get-topvisor-summary', async (_, userId, apiKey, projectId, date) => {
+  try {
+    const tv = getTV(userId, apiKey);
+    const options = date ? { date } : {};
+    return await tv.getProjectSummary(projectId, options);
+  } catch (e) { return { success: false, error: e.message }; }
+});
+
+// ✅ НОВОЕ: История проверок (список дат)
+ipcMain.handle('get-topvisor-history', async (_, userId, apiKey, projectId, daysBack) => {
+  try {
+    const tv = getTV(userId, apiKey);
+    return await tv.getCheckHistory(projectId, { daysBack: daysBack || 60 });
+  } catch (e) { return { success: false, error: e.message }; }
+});
+
+// ✅ НОВОЕ: Ключевые слова проекта
+ipcMain.handle('get-topvisor-keywords', async (_, userId, apiKey, projectId) => {
+  try {
+    const tv = getTV(userId, apiKey);
+    return await tv.getKeywords(projectId);
+  } catch (e) { return { success: false, error: e.message }; }
+});
+
+// ✅ НОВОЕ: Стоимость проверки
+ipcMain.handle('get-topvisor-checker-price', async (_, userId, apiKey, projectId, regionsIndexes) => {
+  try {
+    const tv = getTV(userId, apiKey);
+    return await tv.getCheckerPrice(projectId, { regionsIndexes });
+  } catch (e) { return { success: false, error: e.message }; }
+});
+
+// ✅ НОВОЕ: Запуск проверки позиций on-demand
+ipcMain.handle('topvisor-check-on-demand', async (_, userId, apiKey, projectId, keywordIds, regionsIndexes) => {
+  try {
+    const tv = getTV(userId, apiKey);
+    return await tv.checkPositionOnDemand(projectId, keywordIds, regionsIndexes);
+  } catch (e) { return { success: false, error: e.message }; }
+});
+
+// === Обратная совместимость: старые хендлеры (можно удалить позже) ===
 ipcMain.handle('topvisor-get-projects', async (_, userId, apiKey) => {
   try {
-    const r = await topvisorRequest(userId, apiKey, 'get/projects_2/projects', {
-      fields: ['id', 'name', 'site', 'status_positions', 'positions_percent'],
-      show_searchers_and_regions: 1,
-    });
-    if (r.success) {
-      const projects = Array.isArray(r.result) ? r.result : [];
-      return { success: true, projects };
-    }
-    return r;
+    const tv = getTV(userId, apiKey);
+    return await tv.getProjects();
   } catch (e) { return { success: false, error: e.message }; }
 });
 
-// Ключевые слова проекта — project_id напрямую
 ipcMain.handle('topvisor-get-keywords', async (_, { userId, apiKey, projectId }) => {
   try {
-    const f = await gf();
-    const url = 'https://api.topvisor.com/v2/json/get/keywords_2/keywords/';
-    const body = { project_id: projectId, fields: ['id', 'name', 'group_id'] };
-    console.log(`[TV] get/keywords_2/keywords →`, JSON.stringify(body));
-    const res = await f(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `bearer ${apiKey}`, 'User-Id': String(userId) },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    console.log(`[TV] ${res.status} ${text.substring(0, 300)}`);
-    const data = JSON.parse(text);
-    if (data.errors && data.errors.length > 0) {
-      return { success: false, error: data.errors.map(e => e.string || JSON.stringify(e)).join('; ') };
-    }
-    return { success: true, keywords: Array.isArray(data.result) ? data.result : [] };
+    const tv = getTV(userId, apiKey);
+    return await tv.getKeywords(projectId);
   } catch (e) { return { success: false, error: e.message }; }
 });
 
-// Получение позиций — get/positions_2/history/
-// v4.1: date1/date2 ВСЕГДА обязательны! type_range: 2 (до 31 дат в периоде)
 ipcMain.handle('topvisor-get-positions', async (_, { userId, apiKey, projectId }) => {
   try {
-    const f = await gf();
-    const url = 'https://api.topvisor.com/v2/json/get/positions_2/history/';
-    const today = new Date().toISOString().split('T')[0];
-
-    const riList = [[1],[2],[3],[4],[1,2,3,4]];
-
-    for (const ri of riList) {
-      // Попытка 1: dates с конкретными датами (как в примере Topvisor API)
-      // Попытка 2: date1/date2 за 30 дней
-      const bodyVariants = [
-        {
-          project_id: String(projectId),
-          regions_indexes: ri.map(String),
-          dates: ['2026-05-26', '2026-06-03', today],
-          show_headers: 1,
-          show_exists_dates: 1,
-          fields: ['id', 'name'],
-          positions_fields: ['position', 'relevant_url'],
-        },
-        {
-          project_id: String(projectId),
-          regions_indexes: ri.map(String),
-          date1: new Date(Date.now() - 30 * 86400000).toISOString().split('T')[0],
-          date2: today,
-          show_headers: 1,
-          show_exists_dates: 1,
-          fields: ['id', 'name'],
-          positions_fields: ['position', 'relevant_url'],
-          type_range: 2,
-        },
-      ];
-
-      for (const body of bodyVariants) {
-
-        console.log(`[TV] history/ ri=${JSON.stringify(ri)} body=${JSON.stringify(body).substring(0, 200)}`);
-        let res;
-        try {
-          res = await f(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Authorization': `bearer ${apiKey}`, 'User-Id': String(userId) },
-            body: JSON.stringify(body),
-          });
-        } catch (e) { console.log(`[TV] fetch error: ${e.message}`); continue; }
-
-        const text = await res.text();
-        let data;
-        try { data = JSON.parse(text); } catch { continue; }
-
-        if (data.errors?.length > 0) {
-          const msg = data.errors.map(e => e.string || '').join('; ');
-          if (msg.includes('regions_indexes')) { console.log(`[TV] ri=${JSON.stringify(ri)} invalid, skip`); break; }
-          console.log(`[TV] error: ${msg}`);
-          continue;
-        }
-
-        const dates = data.result?.headers?.dates || data.result?.existsDates || [];
-        const kws = data.result?.keywords || [];
-        let hasPos = false;
-        for (const kw of kws) { if (kw.positionsData && Object.keys(kw.positionsData).length > 0) { hasPos = true; break; } }
-
-        console.log(`[TV] ri=${JSON.stringify(ri)}: dates=${dates.length}, kws=${kws.length}, hasPos=${hasPos}`);
-        // v4.2: Логируем полный первый keyword + existsDates + ВСЕ ключи result для отладки
-        if (kws.length > 0 && body.dates) {
-          console.log(`[TV] FULL kw[0]: ${JSON.stringify(kws[0])}`);
-          console.log(`[TV] result keys: ${Object.keys(data.result || {}).join(', ')}`);
-          if (data.result?.existsDates) console.log(`[TV] existsDates: ${JSON.stringify(data.result.existsDates)}`);
-          if (data.result?.headers) console.log(`[TV] headers keys: ${Object.keys(data.result.headers).join(', ')}`);
-          if (data.result?.headers?.dates) console.log(`[TV] headers.dates: ${JSON.stringify(data.result.headers.dates)}`);
-          if (data.result?.headers?.positionsFields) console.log(`[TV] positionsFields: ${JSON.stringify(data.result.headers.positionsFields)}`);
-        }
-
-        if (dates.length > 0 || hasPos) {
-          // Извлекаем даты из positionsData если dates пуст
-          if (dates.length === 0 && hasPos) {
-            const allDates = new Set();
-            kws.forEach(kw => { if (kw.positionsData) Object.keys(kw.positionsData).forEach(k => { const d = k.split(':')[0]; if (/^\d{4}-\d{2}-\d{2}$/.test(d)) allDates.add(d); }); });
-            if (!data.result.headers) data.result.headers = {};
-            data.result.headers.dates = Array.from(allDates).sort();
-          }
-          if (kws.length > 0 && kws[0].positionsData) {
-            console.log(`[TV] ✅ kw[0]: ${JSON.stringify(kws[0]).substring(0, 400)}`);
-          }
-          console.log(`[TV] ✅ FOUND positions! dates=${data.result.headers?.dates?.length || dates.length}`);
-          return { success: true, positions: data.result };
-        }
-      }
-    }
-
-    return { success: true, positions: { headers: { dates: [] }, keywords: [] }, noData: true, message: 'Позиции не найдены. Запустите проверку в Topvisor и дождитесь завершения.' };
+    const tv = getTV(userId, apiKey);
+    const result = await tv.getPositions(projectId);
+    if (!result.success) return result;
+    return { success: true, positions: { headers: result.headers, keywords: result.keywords, existsDates: result.availableDates || [] } };
   } catch (e) { return { success: false, error: e.message }; }
 });
 
-// Запуск проверки позиций — edit/positions_2/checker/go
-// v3.3: НЕ передаём regions_indexes — Topvisor проверит ВСЕ регионы проекта
 ipcMain.handle('topvisor-check-positions', async (_, { userId, apiKey, projectId }) => {
   try {
-    const f = await gf();
-    const url = 'https://api.topvisor.com/v2/json/edit/positions_2/checker/go/';
-    // Только filters с ID проекта, БЕЗ regions_indexes
-    const body = {
-      filters: [{ name: 'id', operator: 'EQUALS', values: [projectId] }],
-    };
-    console.log(`[TV] edit/positions_2/checker/go →`, JSON.stringify(body));
-    const res = await f(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `bearer ${apiKey}`, 'User-Id': String(userId) },
-      body: JSON.stringify(body),
-    });
-    const text = await res.text();
-    console.log(`[TV] ${res.status} ${text.substring(0, 300)}`);
-    const data = JSON.parse(text);
-
-    // Если есть ошибки — проверяем не связаны ли с regions
-    if (data.errors && data.errors.length > 0) {
-      const nonRegionErrors = data.errors.filter(e => !(e.string || '').includes('regions_indexes'));
-      if (nonRegionErrors.length > 0) {
-        return { success: false, error: nonRegionErrors.map(e => e.string || JSON.stringify(e)).join('; ') };
-      }
-      // Если ошибка только про regions — считаем успешным (проверка запущена для доступных)
-    }
-
-    return { success: true, projectsIds: data.result?.projectsIds || data.result?.projectIds || [projectId] };
+    const tv = getTV(userId, apiKey);
+    return await tv.checkPositionOnDemand(projectId, null, null);
   } catch (e) { return { success: false, error: e.message }; }
 });
 
@@ -522,8 +365,6 @@ ipcMain.handle('check-antidetect', async (_, { profile, proxy }) => {
     const br = await tmpAuto.openBrowser(proxy);
     const pg = await tmpAuto.openPage(br, profile, proxy);
     const results = {};
-
-    // Sannysoft
     try {
       await pg.goto('https://bot.sannysoft.com/', { waitUntil: 'networkidle2', timeout: 30000 });
       await new Promise(r => setTimeout(r, 5000));
@@ -545,7 +386,6 @@ ipcMain.handle('check-antidetect', async (_, { profile, proxy }) => {
       results.sannysoft = screenshot;
       results.sannysoftScore = score;
     } catch {}
-
     await pg.close().catch(() => {});
     await br.close().catch(() => {});
     return { success: true, results };

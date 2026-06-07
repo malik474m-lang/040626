@@ -1,150 +1,663 @@
-import React, { useEffect, useState } from 'react';
-import { useAppStore } from '../store/appStore';
-import { BarChart3, RefreshCw, Loader2, AlertTriangle, ChevronDown, ChevronUp, Globe, TrendingUp, TrendingDown, Minus, Info, Search, Play, Key } from 'lucide-react';
-const getElectronAPI = (): any => { if (typeof window !== 'undefined' && (window as any).electronAPI?.isElectron) return (window as any).electronAPI; return null; };
-interface Project { id: number; name: string; site: string; searchers?: any[]; status_positions?: number; positions_percent?: number; }
-interface PositionData { id?: number; name?: string; keyword?: string; positionsData?: Record<string, any>; }
-export const TopvisorPanel: React.FC = () => {
-  const { apiSettings, addLog, setActiveTab } = useAppStore();
-  const [loading, setLoading] = useState(false); const [balance, setBalance] = useState<number | null>(null); const [balanceError, setBalanceError] = useState<string | null>(null);
-  const [projects, setProjects] = useState<Project[]>([]); const [projectsLoading, setProjectsLoading] = useState(false); const [projectsError, setProjectsError] = useState<string | null>(null);
-  const [selectedProject, setSelectedProject] = useState<Project | null>(null); const [positions, setPositions] = useState<PositionData[]>([]); const [positionDates, setPositionDates] = useState<string[]>([]);
-  const [positionsLoading, setPositionsLoading] = useState(false); const [checkingPositions, setCheckingPositions] = useState(false); const [expandedProject, setExpandedProject] = useState<number | null>(null);
-  const [keywords, setKeywords] = useState<any[]>([]);
-  const api = getElectronAPI(); const isElectron = !!api;
-  const isConfigured = apiSettings.topvisorEnabled && apiSettings.topvisorApiKey && apiSettings.topvisorUserId;
-  const loadBalance = async () => { if (!isElectron || !isConfigured) return; setLoading(true); setBalanceError(null); try { const r = await api.getTopvisorBalance(apiSettings.topvisorUserId, apiSettings.topvisorApiKey); if (r?.success) { setBalance(typeof r.balance === 'number' ? r.balance : parseFloat(r.balance) || 0); } else { setBalanceError(r?.error || 'Ошибка'); } } catch (e: any) { setBalanceError(e?.message); } finally { setLoading(false); } };
-  const loadProjects = async () => { if (!isElectron || !isConfigured) return; setProjectsLoading(true); setProjectsError(null); try { const r = await api.topvisorGetProjects(apiSettings.topvisorUserId, apiSettings.topvisorApiKey); if (r?.success) { setProjects(Array.isArray(r.projects) ? r.projects : []); } else { setProjectsError(r?.error || 'Не удалось загрузить'); } } catch (e: any) { setProjectsError(e?.message); } finally { setProjectsLoading(false); } };
-  // v3.9: region indexes определяет бэкенд автоматически
+/**
+ * TopvisorPanel — раздел отслеживания позиций
+ *
+ * ✨ Добавлено: кликабельная плашка баланса с ручным обновлением
+ */
 
-  const loadPositions = async (project: Project) => {
-    if (!isElectron || !isConfigured) return;
-    setSelectedProject(project); setPositionsLoading(true); setExpandedProject(project.id);
+import React, { useEffect, useState, useRef } from 'react';
+import { useAppStore } from '../store/appStore';
+import {
+  BarChart3, RefreshCw, AlertTriangle, CreditCard,
+  TrendingUp, Award, Target, Search, Wallet, Settings, ChevronRight,
+  Clock, Info, Zap, X, Calculator, History, Calendar
+} from 'lucide-react';
+
+interface TopvisorProject {
+  id: number;
+  name: string;
+  site: string;
+  on: boolean;
+  regions?: any[];
+}
+
+interface ProjectSummary {
+  date: string;
+  dateFrom?: string;
+  dateTo?: string;
+  availableDates?: string[];
+  totalKeywords: number;
+  totalChecks: number;
+  inTop3: number;
+  inTop10: number;
+  inTop30: number;
+  notFound: number;
+  avgPosition: number | null;
+  keywords: any[];
+  headers: any[];
+  regions?: any[];
+}
+
+interface HistoryDate {
+  date: string;
+  meta: any;
+}
+
+interface CheckProgress {
+  active: boolean;
+  startedAt: number;
+  message: string;
+  attempt: number;
+  totalAttempts: number;
+}
+
+interface ConfirmDialogData {
+  keywordsCount: number;
+  regionsCount: number;
+  price: number | null;
+  priceLoading: boolean;
+  priceError: string | null;
+  onConfirm: () => void;
+  onCancel: () => void;
+}
+
+export const TopvisorPanel: React.FC = () => {
+  const { apiSettings, setActiveTab, addLog } = useAppStore();
+  const [projects, setProjects] = useState<TopvisorProject[]>([]);
+  const [loadingProjects, setLoadingProjects] = useState(false);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
+  const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null);
+  const [summary, setSummary] = useState<ProjectSummary | null>(null);
+  const [loadingSummary, setLoadingSummary] = useState(false);
+  const [summaryError, setSummaryError] = useState<string | null>(null);
+
+  const [balance, setBalance] = useState<number | null>(null);
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [balanceError, setBalanceError] = useState<string | null>(null);
+  const [balanceUpdatedAt, setBalanceUpdatedAt] = useState<number | null>(null);
+
+  const [history, setHistory] = useState<HistoryDate[]>([]);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
+
+  const [checkProgress, setCheckProgress] = useState<CheckProgress | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogData | null>(null);
+
+  const apiRef = useRef<any>(null);
+  const settingsRef = useRef({
+    userId: apiSettings.topvisorUserId,
+    apiKey: apiSettings.topvisorApiKey,
+    enabled: apiSettings.topvisorEnabled,
+  });
+
+  useEffect(() => {
+    apiRef.current = (window as any).electronAPI;
+    settingsRef.current = {
+      userId: apiSettings.topvisorUserId,
+      apiKey: apiSettings.topvisorApiKey,
+      enabled: apiSettings.topvisorEnabled,
+    };
+  }, [apiSettings.topvisorUserId, apiSettings.topvisorApiKey, apiSettings.topvisorEnabled]);
+
+  const isElectron = !!apiRef.current?.isElectron;
+  const isConfigured =
+    !!apiSettings.topvisorUserId && !!apiSettings.topvisorApiKey && apiSettings.topvisorEnabled;
+
+  const loadProjects = async () => {
+    const api = apiRef.current;
+    const s = settingsRef.current;
+    if (!api?.isElectron || !s.enabled || !s.userId || !s.apiKey) return;
+    setLoadingProjects(true);
+    setProjectsError(null);
     try {
-      try { const kw = await api.topvisorGetKeywords({ userId: apiSettings.topvisorUserId, apiKey: apiSettings.topvisorApiKey, projectId: project.id }); if (kw?.success) setKeywords(Array.isArray(kw.keywords) ? kw.keywords : []); } catch {}
-      // v3.9: Только projectId — бэкенд сам перебирает все regions_indexes
-      const r = await api.topvisorGetPositions({ userId: apiSettings.topvisorUserId, apiKey: apiSettings.topvisorApiKey, projectId: project.id });
-      if (r?.success && r.positions) {
-        // Если бэкенд сказал что данных нет
-        if (r.noData) {
-          setPositions([]); setPositionDates([]);
-          addLog({ level: 'warn', message: `⚠️ ${r.message || 'Нет данных. Нажмите "Проверить".'}` });
-        } else {
-          const pd = r.positions;
-          let kp: PositionData[] = [];
-          if (pd.keywords && Array.isArray(pd.keywords)) kp = pd.keywords;
-          else if (Array.isArray(pd)) kp = pd;
-          let dates: string[] = [];
-          if (pd.headers?.dates) dates = pd.headers.dates;
-          else if (pd.existsDates) dates = pd.existsDates;
-          else { const allDates = new Set<string>(); kp.forEach((k: any) => { if (k.positionsData) Object.keys(k.positionsData).forEach(key => { const d = key.split(':')[0]; if (/^\d{4}-\d{2}-\d{2}$/.test(d)) allDates.add(d); }); }); dates = Array.from(allDates).sort(); }
-          setPositionDates(dates); setPositions(kp);
-          addLog({ level: 'success', message: `✅ Позиции: ${kp.length} слов, ${dates.length} дат` });
+      const result = await api.getTopvisorProjects(s.userId, s.apiKey);
+      if (result.success) {
+        setProjects(result.projects || []);
+        if (result.projects?.length > 0) {
+          setSelectedProjectId(prev => prev || result.projects[0].id);
         }
       } else {
-        setPositions([]); setPositionDates([]);
-        if (r?.error) addLog({ level: 'error', message: `❌ ${r.error}` });
-      }
-    } catch (e: any) { setPositions([]); setPositionDates([]); addLog({ level: 'error', message: `❌ ${e?.message}` }); }
-    finally { setPositionsLoading(false); }
-  };
-  const startPositionCheck = async (project: Project) => {
-    if (!isElectron || !isConfigured) return;
-    setCheckingPositions(true);
-    try {
-      addLog({ level: 'info', message: `🔍 Запуск проверки позиций для ${project.name}...` });
-      const r = await api.topvisorCheckPositions({ userId: apiSettings.topvisorUserId, apiKey: apiSettings.topvisorApiKey, projectId: project.id });
-      if (r?.success) {
-        addLog({ level: 'success', message: `✅ Проверка запущена! Ожидайте 1-5 минут...` });
-        // v3.6: Поллинг — каждые 15 секунд проверяем status_positions проекта
-        addLog({ level: 'info', message: `⏳ Ожидание завершения проверки...` });
-        let attempts = 0;
-        const maxAttempts = 40; // 40 × 15с = 10 минут макс
-        const pollInterval = setInterval(async () => {
-          attempts++;
-          try {
-            const pr = await api.topvisorGetProjects(apiSettings.topvisorUserId, apiSettings.topvisorApiKey);
-            if (pr?.success) {
-              const proj = (pr.projects || []).find((p: any) => p.id === project.id);
-              if (proj) {
-                const status = proj.status_positions;
-                const percent = proj.positions_percent || 0;
-                // status: 0=idle, 1=queued, 2=checking, 3=done
-                if (status === 2) {
-                  addLog({ level: 'info', message: `⏳ Проверка: ${percent}%` });
-                } else if (status === 0 && attempts > 2) {
-                  // Проверка завершена (вернулся в idle)
-                  clearInterval(pollInterval);
-                  addLog({ level: 'success', message: `✅ Проверка завершена! Загружаю позиции...` });
-                  setCheckingPositions(false);
-                  await loadPositions(project);
-                  loadBalance();
-                  return;
-                }
-              }
-            }
-          } catch {}
-          if (attempts >= maxAttempts) {
-            clearInterval(pollInterval);
-            addLog({ level: 'warn', message: `⏹ Таймаут ожидания. Нажмите "Позиции" вручную.` });
-            setCheckingPositions(false);
-          }
-        }, 15000);
-      } else {
-        addLog({ level: 'error', message: `❌ ${r?.error}` });
-        setCheckingPositions(false);
+        setProjectsError(result.error || 'Не удалось загрузить проекты');
       }
     } catch (e: any) {
-      addLog({ level: 'error', message: `❌ ${e?.message}` });
-      setCheckingPositions(false);
+      setProjectsError(e?.message || 'Ошибка');
+    } finally {
+      setLoadingProjects(false);
     }
   };
-  useEffect(() => { if (isElectron && isConfigured) { loadBalance(); loadProjects(); } }, [isConfigured]);
-  if (!isConfigured) return (<div className="space-y-6"><div><h1 className="text-2xl font-bold text-white flex items-center gap-2"><BarChart3 className="w-6 h-6 text-cyan-400" /> Позиции</h1></div><div className="bg-gray-800/50 border border-gray-700/50 rounded-xl p-12 text-center"><Key className="w-12 h-12 text-gray-700 mx-auto mb-3" /><p className="text-gray-400 font-medium">Topvisor не настроен</p><p className="text-gray-600 text-sm mt-1 mb-4">Настройте API-ключ в разделе «API»</p><button onClick={() => setActiveTab('api')} className="bg-cyan-600 hover:bg-cyan-500 text-white px-4 py-2 rounded-lg text-sm">Перейти в настройки API</button></div></div>);
-  if (!isElectron) return (<div className="space-y-6"><div><h1 className="text-2xl font-bold text-white flex items-center gap-2"><BarChart3 className="w-6 h-6 text-cyan-400" /> Позиции</h1></div><div className="bg-yellow-500/10 border border-yellow-500/20 rounded-lg p-4 flex items-center gap-3"><AlertTriangle className="w-5 h-5 text-yellow-400 shrink-0" /><div><p className="text-yellow-200 text-sm font-medium">Требуется Desktop версия</p><p className="text-yellow-200/70 text-xs">Запустите START-ELECTRON.bat</p></div></div></div>);
-  const getPositionByDate = (item: PositionData, date: string): number | null => { const pd = item.positionsData; if (!pd) return null; for (const key of Object.keys(pd)) { if (key.startsWith(date)) { const val = pd[key]; if (val == null) return null; const p = val.position ?? val; if (p === '--' || p === '-' || p === '' || p === null) return null; const n = parseInt(String(p), 10); return isNaN(n) ? null : n; } } return null; };
-  const getPositionColor = (pos: number | null) => { if (pos === null) return 'text-gray-600'; if (pos <= 3) return 'text-emerald-400 font-bold'; if (pos <= 10) return 'text-green-400'; if (pos <= 30) return 'text-yellow-400'; if (pos <= 50) return 'text-orange-400'; return 'text-red-400'; };
-  const getTrend = (c: number | null, p: number | null) => { if (c === null || p === null) return null; return p - c; };
-  const formatDate = (d: string) => { try { const dt = new Date(d); return `${dt.getDate().toString().padStart(2,'0')}.${(dt.getMonth()+1).toString().padStart(2,'0')}`; } catch { return d; } };
+
+  const loadSummary = async (projectId: number, date?: string) => {
+    const api = apiRef.current;
+    const s = settingsRef.current;
+    if (!api?.isElectron || !s.enabled || !s.userId || !s.apiKey) return;
+    setLoadingSummary(true);
+    setSummaryError(null);
+    try {
+      const result = await api.getTopvisorSummary(s.userId, s.apiKey, projectId, date);
+      if (result.success) {
+        setSummary(result);
+        if (result.availableDates && result.availableDates.length > 0 && !date) {
+          setSelectedDate(result.date);
+        }
+      } else {
+        setSummaryError(result.error || 'Не удалось загрузить позиции');
+        setSummary(null);
+      }
+    } catch (e: any) {
+      setSummaryError(e?.message || 'Ошибка');
+    } finally {
+      setLoadingSummary(false);
+    }
+  };
+
+  const loadHistory = async (projectId: number) => {
+    const api = apiRef.current;
+    const s = settingsRef.current;
+    if (!api?.isElectron || !s.enabled || !s.userId || !s.apiKey) return;
+    setLoadingHistory(true);
+    try {
+      const result = await api.getTopvisorHistory(s.userId, s.apiKey, projectId, 60);
+      if (result.success) {
+        setHistory(result.dates || []);
+        addLog({ level: 'info', message: `📅 Найдено ${result.dates?.length || 0} дат проверок` });
+      } else {
+        addLog({ level: 'warn', message: `⚠️ История проверок: ${result.error}` });
+      }
+    } catch (e: any) {
+      addLog({ level: 'error', message: `❌ Ошибка истории: ${e?.message || e}` });
+    } finally {
+      setLoadingHistory(false);
+    }
+  };
+
+  const checkBalance = async (silent = false) => {
+    const api = apiRef.current;
+    const s = settingsRef.current;
+    if (!api?.isElectron || !s.enabled || !s.userId || !s.apiKey) {
+      if (!silent) addLog({ level: 'error', message: '❌ Topvisor API не настроен' });
+      return;
+    }
+    setBalanceLoading(true);
+    setBalanceError(null);
+    try {
+      const result = await api.getTopvisorBalance(s.userId, s.apiKey);
+      if (result.success) {
+        setBalance(result.balance);
+        setBalanceUpdatedAt(Date.now());
+        if (!silent) addLog({ level: 'success', message: `💰 Баланс Topvisor: ${result.balance.toFixed(2)} ₽` });
+      } else {
+        setBalanceError(result.error || 'Ошибка');
+        if (!silent) addLog({ level: 'error', message: `❌ Не удалось обновить баланс: ${result.error}` });
+      }
+    } catch (e: any) {
+      const errMsg = e?.message || 'Ошибка';
+      setBalanceError(errMsg);
+      if (!silent) addLog({ level: 'error', message: `❌ Сбой проверки баланса: ${errMsg}` });
+    } finally {
+      setBalanceLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isConfigured && isElectron) { loadProjects(); checkBalance(true); }
+  }, [apiSettings.topvisorUserId, apiSettings.topvisorApiKey, apiSettings.topvisorEnabled]);
+
+  useEffect(() => {
+    if (selectedProjectId) {
+      setSelectedDate(null);
+      setHistory([]);
+      loadSummary(selectedProjectId);
+      loadHistory(selectedProjectId);
+    }
+  }, [selectedProjectId]);
+
+  const selectedProject = projects.find(p => p.id === selectedProjectId);
+
+  const handleSelectDate = (date: string) => {
+    if (!selectedProjectId || date === selectedDate) return;
+    setSelectedDate(date);
+    loadSummary(selectedProjectId, date);
+  };
+
+  const handleCheckPositions = async () => {
+    if (!selectedProjectId || !selectedProject) return;
+    const api = apiRef.current;
+    const s = settingsRef.current;
+    if (!api?.isElectron) return;
+
+    try {
+      const keywordsResult = await api.getTopvisorKeywords(s.userId, s.apiKey, selectedProjectId);
+      if (!keywordsResult.success) { addLog({ level: 'error', message: `❌ Не удалось получить фразы: ${keywordsResult.error}` }); return; }
+      if (!keywordsResult.keywords || keywordsResult.keywords.length === 0) { addLog({ level: 'error', message: '❌ У проекта нет ключевых фраз' }); return; }
+
+      const keywordIds = keywordsResult.keywords.map((k: any) => k.id);
+      const regionsCount = selectedProject.regions?.length || 0;
+
+      setConfirmDialog({
+        keywordsCount: keywordIds.length, regionsCount,
+        price: null, priceLoading: true, priceError: null,
+        onConfirm: () => { setConfirmDialog(null); startCheckProcess(keywordIds); },
+        onCancel: () => setConfirmDialog(null),
+      });
+
+      checkBalance(true);
+
+      try {
+        const priceResult = await api.getTopvisorCheckerPrice(s.userId, s.apiKey, selectedProjectId, null);
+        setConfirmDialog(prev => prev ? {
+          ...prev, priceLoading: false,
+          price: priceResult.success ? priceResult.price : null,
+          priceError: priceResult.success ? null : (priceResult.error || 'Не удалось рассчитать'),
+        } : null);
+        if (priceResult.success) addLog({ level: 'info', message: `💰 Стоимость проверки: ${priceResult.price.toFixed(2)} ₽` });
+      } catch (e: any) {
+        setConfirmDialog(prev => prev ? { ...prev, priceLoading: false, price: null, priceError: e?.message || 'Ошибка' } : null);
+      }
+    } catch (e: any) {
+      addLog({ level: 'error', message: `❌ Сбой: ${e?.message || e}` });
+    }
+  };
+
+  const startCheckProcess = async (keywordIds: number[]) => {
+    if (!selectedProjectId || !selectedProject) return;
+    const api = apiRef.current;
+    const s = settingsRef.current;
+    if (!api?.isElectron) return;
+
+    try {
+      setCheckProgress({ active: true, startedAt: Date.now(), message: 'Отправка задания на проверку...', attempt: 0, totalAttempts: 18 });
+      addLog({ level: 'info', message: `🔄 Запуск проверки ${keywordIds.length} фраз...` });
+
+      const checkResult = await api.topvisorCheckOnDemand(s.userId, s.apiKey, selectedProjectId, keywordIds, null);
+      if (!checkResult.success) {
+        addLog({ level: 'error', message: `❌ Ошибка запуска: ${checkResult.error}` });
+        setSummaryError(`Не удалось запустить проверку: ${checkResult.error}`);
+        setCheckProgress(null);
+        return;
+      }
+
+      addLog({ level: 'success', message: `✅ Задание отправлено. Ожидание...` });
+      await checkBalance(true);
+
+      const MAX_ATTEMPTS = 18;
+      const INTERVAL_MS = 20000;
+      const initialDate = summary?.date || '';
+      const initialKeywordsHash = summary ? JSON.stringify(summary.keywords) : '';
+
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        setCheckProgress({ active: true, startedAt: Date.now(), message: `Ожидание результатов... (${attempt}/${MAX_ATTEMPTS})`, attempt, totalAttempts: MAX_ATTEMPTS });
+        await new Promise(resolve => setTimeout(resolve, INTERVAL_MS));
+
+        try {
+          const result = await api.getTopvisorSummary(s.userId, s.apiKey, selectedProjectId);
+          if (result.success && result.keywords?.length > 0) {
+            const newKeywordsHash = JSON.stringify(result.keywords);
+            const dateChanged = result.date !== initialDate;
+            const dataChanged = newKeywordsHash !== initialKeywordsHash;
+            const hasFreshData = result.totalChecks > 0;
+
+            if ((dateChanged || dataChanged) && hasFreshData) {
+              addLog({ level: 'success', message: `✅ Результаты получены! Дата: ${result.date}` });
+              setSummary(result);
+              setSelectedDate(result.date);
+              await checkBalance(true);
+              loadHistory(selectedProjectId);
+              setCheckProgress(null);
+              return;
+            }
+          }
+        } catch {}
+      }
+
+      addLog({ level: 'warn', message: '⏱ Превышено время ожидания. Нажмите «Обновить» позже.' });
+      setCheckProgress(null);
+      await loadSummary(selectedProjectId);
+      await loadHistory(selectedProjectId);
+      await checkBalance(true);
+    } catch (e: any) {
+      addLog({ level: 'error', message: `❌ Сбой: ${e?.message || e}` });
+      setCheckProgress(null);
+    }
+  };
+
+  const formatBalanceUpdated = () => {
+    if (!balanceUpdatedAt) return '';
+    const diff = Date.now() - balanceUpdatedAt;
+    const sec = Math.floor(diff / 1000);
+    if (sec < 60) return 'только что';
+    const min = Math.floor(sec / 60);
+    if (min < 60) return `${min} мин назад`;
+    return `${Math.floor(min / 60)} ч назад`;
+  };
+
+  // ===== NOT CONFIGURED =====
+  if (!isConfigured) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <h1 className="text-2xl font-bold text-white flex items-center gap-2">
+            <BarChart3 className="w-6 h-6 text-cyan-400" /> Позиции в поиске (Topvisor)
+          </h1>
+          <p className="text-gray-400 text-sm mt-1">Отслеживание позиций в Яндекс и Google</p>
+        </div>
+        <div className="bg-gray-800/50 border border-gray-700/50 rounded-xl p-8 text-center">
+          <BarChart3 className="w-16 h-16 text-gray-600 mx-auto mb-4" />
+          <h3 className="text-white font-semibold mb-2">Topvisor не настроен</h3>
+          <p className="text-gray-400 text-sm mb-6 max-w-md mx-auto">Перейдите в раздел «API» и заполните данные.</p>
+          <div className="flex items-center gap-3 justify-center flex-wrap">
+            <button onClick={() => setActiveTab('api')} className="flex items-center gap-1.5 bg-cyan-600 hover:bg-cyan-500 text-white px-5 py-2.5 rounded-lg text-sm font-medium">
+              <Settings className="w-4 h-4" /> Перейти в API
+            </button>
+            <a href="https://topvisor.com/?inv=498106" target="_blank" rel="noopener noreferrer" className="flex items-center gap-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-400 px-5 py-2.5 rounded-lg text-sm font-medium border border-emerald-600/30">
+              <CreditCard className="w-4 h-4" /> Зарегистрироваться
+            </a>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const isInsufficientBalance = confirmDialog && confirmDialog.price !== null && balance !== null && balance < confirmDialog.price;
+
+  // ===== MAIN RENDER =====
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between"><div><h1 className="text-2xl font-bold text-white flex items-center gap-2"><BarChart3 className="w-6 h-6 text-cyan-400" /> Позиции</h1><p className="text-gray-400 text-sm mt-1">Topvisor — позиции по дням</p></div><div className="flex items-center gap-2">{balance !== null && <span className="text-emerald-400 text-sm font-medium">{balance.toFixed(2)} ₽</span>}<button onClick={loadBalance} disabled={loading} className="p-2 hover:bg-gray-700 rounded-lg"><RefreshCw className={`w-4 h-4 text-gray-400 ${loading ? 'animate-spin' : ''}`} /></button></div></div>
-      {(balanceError || projectsError) && <div className="bg-red-500/10 border border-red-500/20 rounded-lg p-3 flex items-center gap-2"><AlertTriangle className="w-4 h-4 text-red-400" /><span className="text-red-300 text-sm">{balanceError || projectsError}</span></div>}
-      <div className="grid grid-cols-4 gap-3"><div className="bg-gray-800/50 border border-gray-700/50 rounded-lg p-3 text-center"><p className="text-xs text-gray-500">Баланс</p><p className="text-lg font-bold text-white">{loading ? <Loader2 className="w-4 h-4 animate-spin mx-auto" /> : balance !== null ? `${balance.toFixed(2)} ₽` : '—'}</p></div><div className="bg-gray-800/50 border border-gray-700/50 rounded-lg p-3 text-center"><p className="text-xs text-gray-500">Проектов</p><p className="text-lg font-bold text-cyan-400">{projects.length}</p></div><div className="bg-gray-800/50 border border-gray-700/50 rounded-lg p-3 text-center"><p className="text-xs text-gray-500">Ключевых слов</p><p className="text-lg font-bold text-purple-400">{keywords.length}</p></div><div className="bg-gray-800/50 border border-gray-700/50 rounded-lg p-3 text-center"><p className="text-xs text-gray-500">Дат</p><p className="text-lg font-bold text-amber-400">{positionDates.length}</p></div></div>
-      <div className="bg-gray-800/50 border border-gray-700/50 rounded-xl overflow-hidden"><div className="p-4 border-b border-gray-700/50 flex items-center justify-between"><h3 className="text-white font-semibold flex items-center gap-2"><Globe className="w-4 h-4 text-cyan-400" /> Проекты ({projects.length})</h3><button onClick={loadProjects} disabled={projectsLoading} className="p-1.5 hover:bg-gray-700 rounded"><RefreshCw className={`w-4 h-4 text-gray-400 ${projectsLoading ? 'animate-spin' : ''}`} /></button></div>
-        {projectsLoading ? <div className="p-8 text-center"><Loader2 className="w-6 h-6 text-cyan-400 animate-spin mx-auto mb-2" /><p className="text-gray-500 text-sm">Загрузка...</p></div> : projects.length === 0 ? <div className="p-8 text-center"><Search className="w-10 h-10 text-gray-700 mx-auto mb-2" /><p className="text-gray-400 text-sm">Нет проектов</p></div> : (
-          <div className="divide-y divide-gray-700/30">{projects.map(project => (<div key={project.id}>
-            <div className="flex items-center justify-between p-4 hover:bg-gray-700/20 cursor-pointer" onClick={() => { setExpandedProject(expandedProject === project.id ? null : project.id); if (expandedProject !== project.id) loadPositions(project); }}>
-              <div className="flex items-center gap-3">
-                <Globe className="w-4 h-4 text-cyan-400" />
-                <div>
-                  <p className="text-white text-sm font-medium">{project.name}</p>
-                  <p className="text-gray-500 text-xs">{project.site}</p>
+      {/* Header */}
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <div>
+          <h1 className="text-2xl font-bold text-white flex items-center gap-2"><BarChart3 className="w-6 h-6 text-cyan-400" /> Позиции в поиске</h1>
+          <p className="text-gray-400 text-sm mt-1">Данные из Topvisor по вашим проектам</p>
+        </div>
+        <div className="flex items-center gap-3 flex-wrap">
+          {/* Balance button */}
+          <button onClick={() => checkBalance(false)} disabled={balanceLoading}
+            title={balanceError ? `Ошибка: ${balanceError}` : balanceUpdatedAt ? `Обновлено ${formatBalanceUpdated()}` : 'Проверить баланс'}
+            className={`flex items-center gap-2 border rounded-lg px-3 py-1.5 transition-all disabled:cursor-wait ${balanceError ? 'bg-red-500/10 border-red-500/30 hover:bg-red-500/20' : balance !== null ? 'bg-emerald-500/10 border-emerald-500/20 hover:bg-emerald-500/20' : 'bg-gray-700/50 border-gray-600/30 hover:bg-gray-700'}`}>
+            {balanceLoading ? <RefreshCw className="w-4 h-4 text-cyan-400 animate-spin" /> : balanceError ? <AlertTriangle className="w-4 h-4 text-red-400" /> : <Wallet className={`w-4 h-4 ${balance !== null ? 'text-emerald-400' : 'text-gray-400'}`} />}
+            <div className="text-left">
+              <div className={`text-sm font-medium leading-tight ${balanceError ? 'text-red-300' : balance !== null ? 'text-emerald-400' : 'text-gray-400'}`}>
+                {balanceLoading ? 'Проверка...' : balanceError ? 'Ошибка' : balance !== null ? `${balance.toFixed(2)} ₽` : 'Узнать баланс'}
+              </div>
+              {balanceUpdatedAt && !balanceLoading && !balanceError && <div className="text-[9px] text-gray-500 leading-tight">{formatBalanceUpdated()}</div>}
+            </div>
+            <RefreshCw className={`w-3 h-3 text-gray-500 ${balanceLoading ? 'hidden' : ''}`} />
+          </button>
+
+          <a href="https://topvisor.com/?inv=498106" target="_blank" rel="noopener noreferrer" className="flex items-center gap-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-400 px-4 py-2 rounded-lg text-sm font-medium border border-emerald-600/30">
+            <CreditCard className="w-4 h-4" /> Пополнить
+          </a>
+          <button onClick={() => { loadProjects(); checkBalance(true); if (selectedProjectId) { loadSummary(selectedProjectId, selectedDate || undefined); loadHistory(selectedProjectId); } }}
+            disabled={loadingProjects || loadingSummary || checkProgress?.active}
+            className="flex items-center gap-1.5 bg-gray-700 hover:bg-gray-600 disabled:opacity-50 text-gray-300 px-4 py-2 rounded-lg text-sm">
+            <RefreshCw className={`w-4 h-4 ${(loadingProjects || loadingSummary) ? 'animate-spin' : ''}`} /> Обновить
+          </button>
+        </div>
+      </div>
+
+      {balanceError && !balanceLoading && (
+        <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 flex items-start gap-3">
+          <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+          <div className="flex-1 text-xs">
+            <p className="text-red-200 font-medium">Не удалось получить баланс Topvisor</p>
+            <p className="text-red-200/70 mt-0.5">{balanceError}</p>
+            <button onClick={() => checkBalance(false)} className="mt-2 text-red-300 hover:text-red-200 underline font-medium">Попробовать снова</button>
+          </div>
+        </div>
+      )}
+
+      {checkProgress?.active && (
+        <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl p-4">
+          <div className="flex items-center gap-3 mb-2">
+            <RefreshCw className="w-5 h-5 text-cyan-400 animate-spin" />
+            <div className="flex-1">
+              <div className="text-cyan-200 font-semibold text-sm">Идёт проверка позиций...</div>
+              <div className="text-xs text-cyan-200/70 mt-0.5">{checkProgress.message}</div>
+            </div>
+            <div className="text-xs text-cyan-300 font-mono">{Math.round((Date.now() - checkProgress.startedAt) / 1000)}с</div>
+          </div>
+          <div className="w-full bg-gray-700/50 rounded-full h-1.5 overflow-hidden">
+            <div className="bg-cyan-400 h-full transition-all duration-1000" style={{ width: `${Math.min(95, (checkProgress.attempt / checkProgress.totalAttempts) * 100)}%` }} />
+          </div>
+        </div>
+      )}
+
+      {projectsError && (
+        <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-4 flex items-start gap-3">
+          <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+          <div><p className="text-red-200 font-medium text-sm">Ошибка загрузки проектов</p><p className="text-red-200/70 text-xs mt-1">{projectsError}</p></div>
+        </div>
+      )}
+
+      {projects.length > 0 && (
+        <div className="grid grid-cols-1 lg:grid-cols-4 gap-4">
+          {/* Projects list */}
+          <div className="lg:col-span-1 bg-gray-800/50 border border-gray-700/50 rounded-xl p-4">
+            <h3 className="text-white font-semibold text-sm mb-3 flex items-center gap-2"><Target className="w-4 h-4 text-cyan-400" /> Проекты ({projects.length})</h3>
+            <div className="space-y-1 max-h-[500px] overflow-y-auto">
+              {projects.map((p) => (
+                <button key={p.id} onClick={() => setSelectedProjectId(p.id)} disabled={checkProgress?.active}
+                  className={`w-full text-left px-3 py-2 rounded-lg transition-colors text-sm flex items-center justify-between disabled:opacity-50 ${selectedProjectId === p.id ? 'bg-cyan-500/10 border border-cyan-500/30 text-cyan-300' : 'hover:bg-gray-700/50 text-gray-300 border border-transparent'}`}>
+                  <div className="flex-1 min-w-0">
+                    <div className="font-medium truncate">{p.name}</div>
+                    {p.site && p.site !== p.name && <div className="text-xs text-gray-500 truncate font-mono">{p.site}</div>}
+                  </div>
+                  {selectedProjectId === p.id && <ChevronRight className="w-4 h-4 shrink-0 ml-2" />}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Main content */}
+          <div className="lg:col-span-3 space-y-4">
+            {selectedProject && (
+              <div className="bg-gray-800/50 border border-gray-700/50 rounded-xl p-5">
+                <div className="flex items-start justify-between mb-3 gap-4">
+                  <div className="flex-1 min-w-0">
+                    <h3 className="text-white font-semibold truncate">{selectedProject.name}</h3>
+                    {selectedProject.site && <p className="text-xs text-gray-500 font-mono mt-0.5 truncate">{selectedProject.site}</p>}
+                  </div>
+                  <button onClick={handleCheckPositions} disabled={checkProgress?.active || loadingSummary}
+                    className="flex items-center gap-1.5 bg-cyan-600 hover:bg-cyan-500 disabled:bg-gray-700 disabled:cursor-not-allowed text-white px-4 py-2.5 rounded-lg text-sm font-medium shadow-lg shadow-cyan-600/20 disabled:shadow-none shrink-0">
+                    {checkProgress?.active ? <><RefreshCw className="w-4 h-4 animate-spin" /> Проверяется...</> : <><Zap className="w-4 h-4" /> Проверить позиции</>}
+                  </button>
                 </div>
-                {/* v3.9: Статус проверки */}
-                {(project as any).status_positions === 2 && (
-                  <div className="flex items-center gap-1.5 ml-2">
-                    <Loader2 className="w-3 h-3 text-amber-400 animate-spin" />
-                    <span className="text-xs text-amber-400 font-medium">Проверка: {(project as any).positions_percent || 0}%</span>
+
+                {/* History dates */}
+                {history.length > 0 && (
+                  <div className="mt-3 pt-3 border-t border-gray-700/50">
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-xs text-gray-500 flex items-center gap-1.5"><History className="w-3.5 h-3.5" /> История проверок ({history.length}):</span>
+                      {loadingHistory && <RefreshCw className="w-3 h-3 text-cyan-400 animate-spin" />}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto">
+                      {history.map((h, i) => {
+                        const isActive = (selectedDate || summary?.date) === h.date;
+                        const dateObj = new Date(h.date);
+                        const day = dateObj.getDate();
+                        const month = dateObj.toLocaleDateString('ru-RU', { month: 'short' });
+                        return (
+                          <button key={i} onClick={() => handleSelectDate(h.date)} disabled={loadingSummary || checkProgress?.active}
+                            className={`text-xs px-2.5 py-1 rounded transition-all disabled:opacity-50 disabled:cursor-not-allowed font-mono ${isActive ? 'bg-cyan-500 text-white shadow shadow-cyan-500/30' : 'bg-gray-700/50 hover:bg-gray-700 text-gray-300 border border-gray-600/30'}`}
+                            title={`Загрузить данные за ${h.date}`}>
+                            <Calendar className="w-3 h-3 inline mr-1" />{day} {month}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
-                {(project as any).status_positions === 0 && positionDates.length === 0 && selectedProject?.id === project.id && !positionsLoading && (
-                  <span className="text-xs text-gray-500 ml-2">Нет данных</span>
+
+                {summary?.date && <p className="text-xs text-gray-500 mt-3 flex items-center gap-1"><Clock className="w-3 h-3" /> Данные на: <span className="text-cyan-400 font-medium ml-1">{summary.date}</span></p>}
+
+                {selectedProject.regions && selectedProject.regions.length > 0 && (
+                  <div className="mt-3 pt-3 border-t border-gray-700/50">
+                    <div className="text-xs text-gray-500 mb-1.5">Регионы ({selectedProject.regions.length}):</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedProject.regions.map((r: any, i: number) => (
+                        <span key={i} className={`text-xs px-2 py-0.5 rounded ${r.enabled !== false ? 'bg-cyan-500/10 text-cyan-300 border border-cyan-500/20' : 'bg-gray-700/50 text-gray-500 line-through'}`}>
+                          {r.searcher} / {r.name}{r.device === 2 && ' 📱'}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
                 )}
               </div>
-              <div className="flex items-center gap-2">
-                <button onClick={(e) => { e.stopPropagation(); loadPositions(project); }} className="px-3 py-1.5 bg-cyan-600/20 hover:bg-cyan-600/30 text-cyan-400 rounded text-xs">Позиции</button>
-                <button onClick={(e) => { e.stopPropagation(); startPositionCheck(project); }} disabled={checkingPositions || (project as any).status_positions === 2} className="px-3 py-1.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-400 rounded text-xs flex items-center gap-1 disabled:opacity-50">
-                  {(project as any).status_positions === 2 ? <Loader2 className="w-3 h-3 animate-spin" /> : checkingPositions ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-3 h-3" />}
-                  {(project as any).status_positions === 2 ? `${(project as any).positions_percent || 0}%` : 'Проверить'}
-                </button>
-                <button onClick={(e) => { e.stopPropagation(); loadProjects(); }} className="p-1.5 hover:bg-gray-700 rounded text-gray-500 hover:text-gray-300" title="Обновить статус"><RefreshCw className="w-3 h-3" /></button>
-                {expandedProject === project.id ? <ChevronUp className="w-4 h-4 text-gray-500" /> : <ChevronDown className="w-4 h-4 text-gray-500" />}
+            )}
+
+            {summaryError && (
+              <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-4 flex items-start gap-3">
+                <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+                <div className="flex-1 min-w-0"><p className="text-red-200 font-medium text-sm">Ошибка загрузки позиций</p><p className="text-red-200/70 text-xs mt-1 break-words">{summaryError}</p></div>
               </div>
-            </div>
-            {expandedProject === project.id && selectedProject?.id === project.id && (<div className="px-4 pb-4">{positionsLoading ? <div className="py-6 text-center"><Loader2 className="w-5 h-5 text-cyan-400 animate-spin mx-auto mb-2" /><p className="text-gray-500 text-sm">Загрузка позиций...</p></div> : positions.length === 0 ? <div className="py-6 text-center"><Search className="w-8 h-8 text-gray-700 mx-auto mb-2" /><p className="text-gray-400 text-sm">{(project as any).status_positions === 2 ? `⏳ Проверка идёт (${(project as any).positions_percent || 0}%). Дождитесь завершения и нажмите "Позиции".` : 'Нет данных о позициях. Нажмите "Проверить" для запуска, затем дождитесь завершения.'}</p><p className="text-gray-600 text-xs mt-2">Статус: {(project as any).status_positions === 0 ? 'Готов' : (project as any).status_positions === 1 ? 'В очереди' : (project as any).status_positions === 2 ? 'Проверяется' : (project as any).status_positions === 3 ? 'Завершено' : 'Неизвестно'}</p></div> : (<div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr className="border-b border-gray-700/50"><th className="text-left py-2 px-2 text-gray-500 font-medium sticky left-0 bg-gray-800/50 min-w-[200px]">Ключевое слово</th>{positionDates.map(date => (<th key={date} className="text-center py-2 px-1.5 text-gray-500 font-medium whitespace-nowrap min-w-[50px]">{formatDate(date)}</th>))}<th className="text-center py-2 px-2 text-gray-500 font-medium min-w-[70px]">Δ тренд</th></tr></thead><tbody>{positions.slice(0, 100).map((pos, idx) => { const kwName = pos.name || pos.keyword || `#${pos.id || idx}`; const posValues = positionDates.map(d => getPositionByDate(pos, d)); const lastNonNull = [...posValues].reverse().find(v => v !== null); const prevIdx2 = posValues.lastIndexOf(lastNonNull as any); const prevNonNull = prevIdx2 > 0 ? posValues.slice(0, prevIdx2).reverse().find(v => v !== null) : null; const diff = getTrend(lastNonNull ?? null, prevNonNull ?? null); return (<tr key={idx} className="border-b border-gray-700/20 hover:bg-gray-700/10"><td className="py-1.5 px-2 text-white sticky left-0 bg-gray-900/80 truncate max-w-[200px]" title={kwName}>{kwName}</td>{posValues.map((val, di) => (<td key={di} className={`py-1.5 px-1.5 text-center ${getPositionColor(val)}`}>{val !== null ? val : <span className="text-gray-700">—</span>}</td>))}<td className="py-1.5 px-2 text-center">{diff !== null && diff > 0 && <span className="text-emerald-400 flex items-center justify-center gap-0.5"><TrendingUp className="w-3 h-3" />+{diff}</span>}{diff !== null && diff < 0 && <span className="text-red-400 flex items-center justify-center gap-0.5"><TrendingDown className="w-3 h-3" />{diff}</span>}{diff !== null && diff === 0 && <span className="text-gray-500 flex items-center justify-center gap-0.5"><Minus className="w-3 h-3" />0</span>}{diff === null && <span className="text-gray-700">—</span>}</td></tr>); })}</tbody></table>{positions.length > 100 && <p className="text-gray-600 text-xs text-center mt-2">Показано 100 из {positions.length}</p>}</div>)}</div>)}
-          </div>))}</div>)}
+            )}
+
+            {loadingSummary && !summary && (
+              <div className="bg-gray-800/50 border border-gray-700/50 rounded-xl p-8 text-center">
+                <RefreshCw className="w-8 h-8 text-cyan-400 mx-auto mb-2 animate-spin" /><p className="text-gray-400 text-sm">Загрузка позиций...</p>
+              </div>
+            )}
+
+            {summary && (
+              <>
+                {summary.totalChecks === 0 && history.length === 0 && (
+                  <div className="bg-blue-500/10 border border-blue-500/30 rounded-lg p-4 flex items-start gap-3">
+                    <Info className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
+                    <div className="flex-1"><p className="text-blue-200 font-medium text-sm">Нет данных о позициях</p><p className="text-blue-200/70 text-xs mt-1">Нажмите <strong>«⚡ Проверить позиции»</strong> чтобы запустить проверку.</p></div>
+                  </div>
+                )}
+
+                {/* Stats cards */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  <div className="bg-emerald-500/10 border border-emerald-500/20 rounded-lg p-4">
+                    <div className="flex items-center gap-2 mb-2"><Award className="w-4 h-4 text-emerald-400" /><span className="text-xs text-gray-400 font-medium">ТОП-3</span></div>
+                    <div className="text-2xl font-bold text-emerald-400">{summary.inTop3}</div>
+                    <div className="text-[10px] text-gray-500 mt-1">из {summary.totalChecks}</div>
+                  </div>
+                  <div className="bg-blue-500/10 border border-blue-500/20 rounded-lg p-4">
+                    <div className="flex items-center gap-2 mb-2"><TrendingUp className="w-4 h-4 text-blue-400" /><span className="text-xs text-gray-400 font-medium">ТОП-10</span></div>
+                    <div className="text-2xl font-bold text-blue-400">{summary.inTop10}</div>
+                    <div className="text-[10px] text-gray-500 mt-1">позиции 4-10</div>
+                  </div>
+                  <div className="bg-yellow-500/10 border border-yellow-500/20 rounded-lg p-4">
+                    <div className="flex items-center gap-2 mb-2"><Search className="w-4 h-4 text-yellow-400" /><span className="text-xs text-gray-400 font-medium">ТОП-30</span></div>
+                    <div className="text-2xl font-bold text-yellow-400">{summary.inTop30}</div>
+                    <div className="text-[10px] text-gray-500 mt-1">позиции 11-30</div>
+                  </div>
+                  <div className="bg-purple-500/10 border border-purple-500/20 rounded-lg p-4">
+                    <div className="flex items-center gap-2 mb-2"><Target className="w-4 h-4 text-purple-400" /><span className="text-xs text-gray-400 font-medium">Средняя</span></div>
+                    <div className="text-2xl font-bold text-purple-400">{summary.avgPosition !== null ? summary.avgPosition : '—'}</div>
+                    <div className="text-[10px] text-gray-500 mt-1">{summary.notFound > 0 ? `${summary.notFound} вне ТОП-100` : 'все в ТОП-100'}</div>
+                  </div>
+                </div>
+
+                {/* Keywords table */}
+                <div className="bg-gray-800/50 border border-gray-700/50 rounded-xl overflow-hidden">
+                  <div className="px-4 py-3 border-b border-gray-700/50 flex justify-between items-center">
+                    <h4 className="text-sm font-medium text-white">Ключевые фразы ({summary.totalKeywords})</h4>
+                    {summary.date && <span className="text-xs text-gray-500">данные на {summary.date}</span>}
+                  </div>
+                  {summary.keywords.length === 0 ? (
+                    <div className="text-center py-12 text-gray-500 text-sm">В проекте нет ключевых фраз</div>
+                  ) : (
+                    <div className="overflow-x-auto max-h-[500px] overflow-y-auto">
+                      <table className="w-full text-sm">
+                        <thead className="sticky top-0 bg-gray-800 z-10">
+                          <tr className="border-b border-gray-700/50">
+                            <th className="text-left text-xs text-gray-400 font-medium px-4 py-2">Ключевая фраза</th>
+                            <th className="text-left text-xs text-gray-400 font-medium px-4 py-2">Позиции</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {summary.keywords.map((kw: any, idx: number) => {
+                            const positions = kw.positionsData || {};
+                            const posEntries = Object.entries(positions);
+                            return (
+                              <tr key={kw.id || idx} className="border-b border-gray-700/30 hover:bg-gray-700/20">
+                                <td className="px-4 py-2.5">
+                                  <div className="text-sm text-gray-200">{kw.name || '—'}</div>
+                                  {kw.target && <div className="text-xs text-gray-500 font-mono truncate max-w-md">{kw.target}</div>}
+                                </td>
+                                <td className="px-4 py-2.5">
+                                  {posEntries.length === 0 ? <span className="text-xs text-gray-500">—</span> : (
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {posEntries.slice(0, 6).map(([region, posObj]: [string, any], i) => {
+                                        const pos = (posObj && typeof posObj === 'object') ? posObj.position : posObj;
+                                        const posNum = parseInt(pos, 10);
+                                        const isInTop = posNum && posNum > 0;
+                                        let colorClass = 'bg-gray-700/50 text-gray-500';
+                                        if (isInTop) {
+                                          if (posNum <= 3) colorClass = 'bg-emerald-500/20 text-emerald-400';
+                                          else if (posNum <= 10) colorClass = 'bg-blue-500/20 text-blue-400';
+                                          else if (posNum <= 30) colorClass = 'bg-yellow-500/20 text-yellow-400';
+                                          else colorClass = 'bg-gray-500/20 text-gray-400';
+                                        }
+                                        return <span key={i} className={`text-xs px-2 py-0.5 rounded font-mono ${colorClass}`} title={`Регион ${region}`}>{isInTop ? `#${posNum}` : '—'}</span>;
+                                      })}
+                                      {posEntries.length > 6 && <span className="text-xs text-gray-500">+{posEntries.length - 6}</span>}
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Footer info */}
+      <div className="bg-emerald-500/5 border border-emerald-500/20 rounded-lg p-4 flex items-start gap-3">
+        <CreditCard className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+        <div className="flex-1">
+          <p className="text-emerald-200 text-sm font-medium">Нужны деньги на проверки?</p>
+          <p className="text-emerald-200/70 text-xs mt-1">Каждая проверка списывается с баланса Topvisor. <a href="https://topvisor.com/?inv=498106" target="_blank" rel="noopener noreferrer" className="text-emerald-300 hover:text-emerald-200 underline font-medium">Пополнить баланс</a>.</p>
+        </div>
       </div>
-      <div className="bg-gray-800/50 border border-gray-700/50 rounded-xl p-4 flex gap-3"><Info className="w-5 h-5 text-cyan-400 shrink-0 mt-0.5" /><div><h4 className="text-white text-sm font-medium">Как пользоваться</h4><p className="text-gray-400 text-xs mt-1">1. Нажмите <strong className="text-emerald-400">"Проверить"</strong> — Topvisor начнёт сканирование позиций (1-5 мин, ~1.5₽/100 слов).<br/>2. Дождитесь завершения (прогресс 100%, статус "Готов"). Нажмите 🔄 для обновления статуса.<br/>3. Нажмите <strong className="text-cyan-400">"Позиции"</strong> — загрузит результаты проверки по дням.</p></div></div>
-    </div>);
+
+      {/* Confirm dialog */}
+      {confirmDialog && (
+        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-gray-800 border border-gray-700 rounded-xl p-6 w-full max-w-md shadow-2xl">
+            <div className="flex items-center justify-between mb-5">
+              <h3 className="text-lg font-semibold text-white flex items-center gap-2"><Zap className="w-5 h-5 text-cyan-400" /> Запустить проверку?</h3>
+              <button onClick={confirmDialog.onCancel} className="text-gray-500 hover:text-gray-300"><X className="w-5 h-5" /></button>
+            </div>
+            <div className="space-y-3 mb-5">
+              <div className="bg-gray-900/50 rounded-lg p-3 space-y-2">
+                <div className="flex justify-between text-sm"><span className="text-gray-400">Проект:</span><span className="text-white font-medium">{selectedProject?.name}</span></div>
+                <div className="flex justify-between text-sm"><span className="text-gray-400">Фраз:</span><span className="text-white font-medium">{confirmDialog.keywordsCount}</span></div>
+                <div className="flex justify-between text-sm"><span className="text-gray-400">Регионов:</span><span className="text-white font-medium">{confirmDialog.regionsCount}</span></div>
+                <div className="flex justify-between text-sm pt-2 border-t border-gray-700/50">
+                  <span className="text-gray-400 flex items-center gap-1"><Calculator className="w-3.5 h-3.5" /> Стоимость:</span>
+                  {confirmDialog.priceLoading ? <span className="flex items-center gap-1 text-cyan-400 text-xs"><RefreshCw className="w-3 h-3 animate-spin" /> Расчёт...</span>
+                    : confirmDialog.priceError ? <span className="text-yellow-400 text-xs">{confirmDialog.priceError}</span>
+                    : confirmDialog.price !== null ? <span className="text-cyan-400 font-bold text-base">{confirmDialog.price.toFixed(2)} ₽</span>
+                    : <span className="text-gray-500 text-xs">—</span>}
+                </div>
+                {balance !== null && <div className="flex justify-between text-sm"><span className="text-gray-400 flex items-center gap-1"><Wallet className="w-3.5 h-3.5" /> Баланс:</span><span className="text-emerald-400 font-medium">{balance.toFixed(2)} ₽</span></div>}
+              </div>
+              {isInsufficientBalance && (
+                <div className="bg-red-500/10 border border-red-500/30 rounded-lg p-3 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <div className="text-xs text-red-200/90 flex-1"><p className="font-medium">Недостаточно средств!</p><p className="mt-1">Не хватает <strong>{(confirmDialog.price! - balance!).toFixed(2)} ₽</strong>. <a href="https://topvisor.com/?inv=498106" target="_blank" rel="noopener noreferrer" className="text-red-300 hover:text-red-100 underline">Пополнить</a></p></div>
+                </div>
+              )}
+            </div>
+            <div className="flex gap-2">
+              <button onClick={confirmDialog.onCancel} className="flex-1 bg-gray-700 hover:bg-gray-600 text-gray-300 py-2.5 rounded-lg font-medium text-sm">Отмена</button>
+              <button onClick={confirmDialog.onConfirm} disabled={confirmDialog.priceLoading || !!isInsufficientBalance}
+                className="flex-1 bg-cyan-600 hover:bg-cyan-500 disabled:bg-gray-700 disabled:cursor-not-allowed text-white py-2.5 rounded-lg font-medium text-sm flex items-center justify-center gap-2">
+                {confirmDialog.priceLoading ? <><RefreshCw className="w-4 h-4 animate-spin" /> Расчёт...</> : isInsufficientBalance ? <>Недостаточно средств</> : <><Zap className="w-4 h-4" /> Запустить</>}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
 };
