@@ -1,10 +1,9 @@
 /**
- * main.cjs v4.0 — Electron Main Process
+ * main.cjs v4.2 — Electron Main Process
  *
- * ИСПРАВЛЕНО v4.0:
- * - Topvisor API: используется TopvisorAPI класс с динамическими regions_indexes
- * - Все методы для нового TopvisorPanel (Summary, History, CheckerPrice, OnDemand)
- * - regions_indexes берутся из данных проекта, а не хардкодом
+ * ✅ ИЗМЕНЕНИЯ v4.2 (относительно v4.0):
+ *   - Добавлена отправка automation-action в renderer для BehaviorVisualizer
+ *   - Остальная логика БЕЗ ИЗМЕНЕНИЙ (капча, прокси, Topvisor — всё как было)
  */
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
@@ -32,6 +31,13 @@ function getTV(userId, apiKey) {
   const key = `${userId}:${apiKey}`;
   if (!_tvInstances[key]) _tvInstances[key] = new TopvisorAPI(userId, apiKey);
   return _tvInstances[key];
+}
+
+// ✅ v4.2: Отправка событий в renderer (для BehaviorVisualizer)
+function sendAction(data) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('automation-action', data);
+  }
 }
 
 // ================================================================
@@ -72,14 +78,21 @@ ipcMain.handle('stop-automation', async () => {
   catch (e) { return { success: false, error: e.message }; }
 });
 
+// ✅ v4.2: отправляем automation-action до и после задачи
 ipcMain.handle('run-search-task', async (_, { profile, task, proxy, behaviorSettings }) => {
   if (!automation) return { success: false, error: 'Not started' };
-  return automation.runSearchTask(profile, task, proxy, behaviorSettings);
+  sendAction({ type: 'searching', description: `🔍 "${task.searchPhrases?.[0] || ''}" → ${task.targetUrl}`, profileId: profile.id, url: task.searchEngine === 'google' ? 'https://www.google.com' : 'https://yandex.ru', searchQuery: task.searchPhrases?.[0], progress: 10 });
+  const result = await automation.runSearchTask(profile, task, proxy, behaviorSettings);
+  sendAction({ type: 'idle', description: result.success ? `✅ Визит ${result.timeSpent}с на ${task.targetUrl}` : `❌ ${result.error}`, profileId: null, url: null, searchQuery: null, progress: 100 });
+  return result;
 });
 
 ipcMain.handle('warmup-profile', async (_, { profile, sites, proxy }) => {
   if (!automation) return { success: false, error: 'Not started' };
-  return automation.warmupProfile(profile, sites, proxy);
+  sendAction({ type: 'warmup', description: `🔥 Нагул: ${sites?.length || 0} сайтов`, profileId: profile.id, progress: 20 });
+  const result = await automation.warmupProfile(profile, sites, proxy);
+  sendAction({ type: 'idle', description: result.success ? `✅ Нагул завершён` : `❌ ${result.error}`, profileId: null, progress: 100 });
+  return result;
 });
 
 ipcMain.handle('run-direct-task', async (_, { profile, targetUrl, minTimeOnSite, maxTimeOnSite, proxy, behaviorSettings }) => {
@@ -94,7 +107,10 @@ ipcMain.handle('run-direct-task', async (_, { profile, targetUrl, minTimeOnSite,
       await tmpAuto.start({ rucaptchaApiKey: null });
       ownsAutomation = true;
     }
-    return await tmpAuto.visitDirect(profile, targetUrl, minTimeOnSite || 30, maxTimeOnSite || 120, proxy, behaviorSettings || {});
+    sendAction({ type: 'direct', description: `🔗 Прямой: ${targetUrl}`, profileId: profile.id, url: `https://${targetUrl}`, progress: 30 });
+    const result = await tmpAuto.visitDirect(profile, targetUrl, minTimeOnSite || 30, maxTimeOnSite || 120, proxy, behaviorSettings || {});
+    sendAction({ type: 'idle', description: result.success ? `✅ Прямой визит ${result.timeSpent}с` : `❌ ${result.error}`, profileId: null, progress: 100 });
+    return result;
   } catch (e) { return { success: false, error: e.message }; }
   finally { if (ownsAutomation && tmpAuto) { try { await tmpAuto.stop(); } catch {} } }
 });
@@ -111,13 +127,16 @@ ipcMain.handle('run-referral-task', async (_, { profile, referral, proxy, behavi
       await tmpAuto.start({ rucaptchaApiKey: null });
       ownsAutomation = true;
     }
-    return await tmpAuto.visitViaReferral(profile, referral, proxy, behaviorSettings || {});
+    sendAction({ type: 'warmup', description: `🔗 Реферал: ${referral.donorUrl} → ${referral.targetDomain}`, profileId: profile.id, url: referral.donorUrl, progress: 30 });
+    const result = await tmpAuto.visitViaReferral(profile, referral, proxy, behaviorSettings || {});
+    sendAction({ type: 'idle', description: result.success ? `✅ Реферал ${result.timeSpent}с` : `❌ ${result.error}`, profileId: null, progress: 100 });
+    return result;
   } catch (e) { return { success: false, error: e.message }; }
   finally { if (ownsAutomation && tmpAuto) { try { await tmpAuto.stop(); } catch {} } }
 });
 
 // ================================================================
-//  Прокси
+//  Прокси — БЕЗ ИЗМЕНЕНИЙ
 // ================================================================
 ipcMain.handle('check-proxy', async (_, proxy) => {
   try { return await BrowserAutomation.checkProxy(proxy); }
@@ -149,7 +168,7 @@ ipcMain.handle('check-proxy-detailed', async (_, proxy) => {
 });
 
 // ================================================================
-//  RuCaptcha
+//  RuCaptcha — БЕЗ ИЗМЕНЕНИЙ
 // ================================================================
 ipcMain.handle('get-rucaptcha-balance', async (_, apiKey) => {
   try {
@@ -162,7 +181,7 @@ ipcMain.handle('get-rucaptcha-balance', async (_, apiKey) => {
 });
 
 // ================================================================
-//  WhatIsMyBrowser — UA Validation
+//  WhatIsMyBrowser — БЕЗ ИЗМЕНЕНИЙ
 // ================================================================
 ipcMain.handle('validate-user-agent', async (_, apiKey, userAgent) => {
   try {
@@ -185,112 +204,72 @@ ipcMain.handle('validate-user-agent', async (_, apiKey, userAgent) => {
 });
 
 // ================================================================
-//  TOPVISOR API v4.0 — через TopvisorAPI класс
-//
-//  Все regions_indexes берутся ДИНАМИЧЕСКИ из проекта!
-//  Старые хендлеры (topvisor-get-projects, topvisor-get-positions,
-//  topvisor-check-positions, topvisor-get-keywords) сохранены
-//  для обратной совместимости.
-//
-//  НОВЫЕ хендлеры для TopvisorPanel v4.0:
-//  - get-topvisor-projects    → TopvisorAPI.getProjects()
-//  - get-topvisor-summary     → TopvisorAPI.getProjectSummary()
-//  - get-topvisor-history     → TopvisorAPI.getCheckHistory()
-//  - get-topvisor-keywords    → TopvisorAPI.getKeywords()
-//  - get-topvisor-checker-price → TopvisorAPI.getCheckerPrice()
-//  - topvisor-check-on-demand → TopvisorAPI.checkPositionOnDemand()
+//  TOPVISOR API v4.0 — БЕЗ ИЗМЕНЕНИЙ
 // ================================================================
 
-// Баланс — через TopvisorAPI.getBalance()
 ipcMain.handle('get-topvisor-balance', async (_, userId, apiKey) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.getBalance();
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).getBalance(); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
-// ✅ НОВОЕ: Проекты через TopvisorAPI (с регионами)
 ipcMain.handle('get-topvisor-projects', async (_, userId, apiKey) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.getProjects();
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).getProjects(); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
-// ✅ НОВОЕ: Сводка позиций (Summary с ТОП-3/10/30 + средняя позиция)
 ipcMain.handle('get-topvisor-summary', async (_, userId, apiKey, projectId, date) => {
   try {
-    const tv = getTV(userId, apiKey);
     const options = date ? { date } : {};
-    return await tv.getProjectSummary(projectId, options);
+    return await getTV(userId, apiKey).getProjectSummary(projectId, options);
   } catch (e) { return { success: false, error: e.message }; }
 });
 
-// ✅ НОВОЕ: История проверок (список дат)
 ipcMain.handle('get-topvisor-history', async (_, userId, apiKey, projectId, daysBack) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.getCheckHistory(projectId, { daysBack: daysBack || 60 });
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).getCheckHistory(projectId, { daysBack: daysBack || 60 }); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
-// ✅ НОВОЕ: Ключевые слова проекта
 ipcMain.handle('get-topvisor-keywords', async (_, userId, apiKey, projectId) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.getKeywords(projectId);
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).getKeywords(projectId); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
-// ✅ НОВОЕ: Стоимость проверки
 ipcMain.handle('get-topvisor-checker-price', async (_, userId, apiKey, projectId, regionsIndexes) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.getCheckerPrice(projectId, { regionsIndexes });
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).getCheckerPrice(projectId, { regionsIndexes }); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
-// ✅ НОВОЕ: Запуск проверки позиций on-demand
 ipcMain.handle('topvisor-check-on-demand', async (_, userId, apiKey, projectId, keywordIds, regionsIndexes) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.checkPositionOnDemand(projectId, keywordIds, regionsIndexes);
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).checkPositionOnDemand(projectId, keywordIds, regionsIndexes); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
-// === Обратная совместимость: старые хендлеры (можно удалить позже) ===
+// Обратная совместимость
 ipcMain.handle('topvisor-get-projects', async (_, userId, apiKey) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.getProjects();
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).getProjects(); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
 ipcMain.handle('topvisor-get-keywords', async (_, { userId, apiKey, projectId }) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.getKeywords(projectId);
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).getKeywords(projectId); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
 ipcMain.handle('topvisor-get-positions', async (_, { userId, apiKey, projectId }) => {
   try {
-    const tv = getTV(userId, apiKey);
-    const result = await tv.getPositions(projectId);
+    const result = await getTV(userId, apiKey).getPositions(projectId);
     if (!result.success) return result;
     return { success: true, positions: { headers: result.headers, keywords: result.keywords, existsDates: result.availableDates || [] } };
   } catch (e) { return { success: false, error: e.message }; }
 });
 
 ipcMain.handle('topvisor-check-positions', async (_, { userId, apiKey, projectId }) => {
-  try {
-    const tv = getTV(userId, apiKey);
-    return await tv.checkPositionOnDemand(projectId, null, null);
-  } catch (e) { return { success: false, error: e.message }; }
+  try { return await getTV(userId, apiKey).checkPositionOnDemand(projectId, null, null); }
+  catch (e) { return { success: false, error: e.message }; }
 });
 
 // ================================================================
-//  Cookies
+//  Cookies — БЕЗ ИЗМЕНЕНИЙ
 // ================================================================
 ipcMain.handle('get-profile-cookies-info', async (_, id) => {
   try {
@@ -309,7 +288,7 @@ ipcMain.handle('clear-profile-cookies', async (_, id) => {
 ipcMain.handle('get-app-path', () => ({ dataDir: app.getPath('userData'), userDataPath: app.getPath('userData') }));
 
 // ================================================================
-//  Файлы
+//  Файлы — БЕЗ ИЗМЕНЕНИЙ
 // ================================================================
 ipcMain.handle('openFileDialog', async (_, o) => {
   try {
@@ -348,7 +327,7 @@ ipcMain.handle('load-file', async (_, filename) => {
 });
 
 // ================================================================
-//  Antidetect check
+//  Antidetect check — БЕЗ ИЗМЕНЕНИЙ (канал check-antidetect)
 // ================================================================
 ipcMain.handle('check-antidetect', async (_, { profile, proxy }) => {
   let tmpAuto = automation;
